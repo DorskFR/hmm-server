@@ -18,6 +18,10 @@ both, the key decides. Without either the answer is `401`. The public listener n
 Run the admin listener only behind a gateway that sets that header itself (sanitising any value the
 client sent) and only let the gateway reach the port.
 
+A request authenticated by the certificate that is not `GET` or `HEAD` must also carry
+`x-hmm-admin: 1` and send its body as `application/json`, or it gets `403`: a browser presents the
+certificate whatever page made the request. The web UI sends the header; a script must add it.
+
 ## Authentication
 
 `Authorization: Bearer hmm_<prefix>_<secret>`. `prefix` is 8 characters of `[A-Za-z0-9]`, `secret`

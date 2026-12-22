@@ -71,7 +71,7 @@ pub struct Config {
     pub s3_access_key_id: Option<String>,
     #[arg(long, env = "AWS_SECRET_ACCESS_KEY", hide_env_values = true, global = true)]
     pub s3_secret_access_key: Option<String>,
-    /// JSON policy; see the README. Unset accepts every report.
+    /// JSON policy; see the README. Unset accepts every project and origin.
     #[arg(long, env = "HMM_POLICY", global = true)]
     pub policy: Option<String>,
     #[arg(long, env = "HMM_MAX_BODY_BYTES", default_value_t = 8 * 1024 * 1024, global = true)]

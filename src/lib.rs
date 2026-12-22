@@ -44,6 +44,8 @@ pub struct AppState {
     /// Wakes the webhook worker once a delivery has been committed.
     pub wake: Notify,
     pub ui_dir: PathBuf,
+    /// How long one report may take to reach the object store.
+    pub upload_timeout: Duration,
 }
 
 impl AppState {
@@ -56,6 +58,7 @@ impl AppState {
             webhooks: webhook::Settings::default(),
             wake: Notify::new(),
             ui_dir: PathBuf::new(),
+            upload_timeout: Duration::from_secs(25),
         }
     }
 }
