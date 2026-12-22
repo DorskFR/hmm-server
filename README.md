@@ -29,7 +29,7 @@ Migrations are applied at start. Point the client at it with `endpoint="https://
 | `HMM_ADMIN_BIND` | `0.0.0.0:8081` | Admin listener: web UI and admin API. Expose it only to a gateway that authenticates clients, see [Admin API](#admin-api). |
 | `HMM_UI_DIR` | `/usr/share/hmm-server/ui` | Built web UI served on the admin listener. Without it `/` answers `404`. |
 | `HMM_WEBHOOK_ALLOW_HOSTS` | none | Comma-separated webhook hosts that may use `http` and resolve to private addresses. |
-| `HMM_MAX_BODY_BYTES` | 32 MiB | Largest request accepted. |
+| `HMM_MAX_BODY_BYTES` | 8 MiB | Largest request accepted. |
 | `HMM_POLICY` | none | JSON, see [Policy](#policy). |
 
 ## HTTP
@@ -56,8 +56,11 @@ credentials are used. `GET /healthz` answers `200` when Postgres is reachable.
 
 A report is checked against [`schema/envelope.v1.json`](schema/envelope.v1.json), the schema
 published by the client package (`make schema` refreshes it, and CI fails when it differs from the
-published one). Three rules a schema cannot express are checked in code: an item's attachment must
-exist, attachment ids are unique, and `context` serialises to at most 16,000 characters.
+published one). Rules the schema leaves out are checked in code: page and item URLs may not be
+`javascript:`, `data:` or `vbscript:` URLs, `createdAt` is a real date, no text holds a NUL
+character, an item's attachment must exist, attachment ids are unique, and `context` serialises to
+at most 16,000 characters. Screenshots are uploaded inside the report's transaction: a report that
+cannot be stored leaves no object behind.
 
 ## Admin API
 
@@ -74,6 +77,9 @@ projects (`*` for all) and to scopes:
 | `attachments:read` | Download screenshots. |
 | `reports:triage` | Change status, assignee, ticket; claim and release; add notes. |
 | `admin` | Keys, webhooks, deliveries, access log. |
+
+An `admin` key limited to some projects lists, revokes and reads the access log of only the keys
+whose projects are all among its own; a `*` key manages every key.
 
 Only the SHA-256 of a key is stored, so the token is shown once, when it is created. The first key
 is made on the command line, which needs only `DATABASE_URL`:
@@ -94,6 +100,12 @@ The admin listener also believes the client certificate subject a gateway puts i
 reach that port can send the header, so only the gateway may reach it, and the gateway must
 overwrite whatever value the client sent. The public listener ignores the header, and neither
 listener sends CORS headers for `/v1/admin`.
+
+A browser presents the client certificate whatever page made the request, so a request
+authenticated by it that is not `GET` or `HEAD` must carry `x-hmm-admin: 1` (or come with
+`Sec-Fetch-Site: same-origin`) and send its body as `application/json`; otherwise it gets `403`.
+The web UI sends the header. The admin listener also answers with a strict
+`Content-Security-Policy`, `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`.
 
 ### Polling for new reports
 
@@ -150,24 +162,29 @@ hosts in `HMM_WEBHOOK_ALLOW_HOSTS`.
 
 ## Policy
 
-Without `HMM_POLICY` every valid report is accepted, for any project key. Each field is optional
-and adds one limit:
+Without `HMM_POLICY` every valid report is accepted, for any project key, within the default
+storage budgets. Each field is optional:
 
 ```json
 {
   "projects": {
-    "shop": { "origins": ["https://shop.example"] },
+    "shop": { "origins": ["https://shop.example"], "storage_budget_bytes": 2147483648 },
     "docs": {}
   },
   "rate_per_minute": 30,
-  "storage_budget_bytes": 5000000000
+  "storage_budget_bytes": 5368709120,
+  "project_budget_bytes": 1073741824
 }
 ```
 
 - `projects`: only these keys are accepted. With `origins`, the request `Origin` must be listed.
-- `rate_per_minute`: per project key and client address, counted in memory per instance. The
-  address is the last entry of `X-Forwarded-For`, so run it behind one trusted proxy.
-- `storage_budget_bytes`: once the stored screenshots reach this total, new reports get `507`.
+- `rate_per_minute`: per project key and client address (IPv6 addresses by /64), counted in memory
+  per instance. The address is the last entry of `X-Forwarded-For`, so run it behind one trusted
+  proxy.
+- `storage_budget_bytes`: bytes kept across all projects, screenshots plus stored reports; a
+  report that would go past it gets `507`. Default 5 GiB.
+- `project_budget_bytes`: the same for each project, default 1 GiB; a project's own
+  `storage_budget_bytes` replaces it.
 
 The project key is public, as it ships in the page. `Origin` can be forged outside a browser, so
 these limit casual misuse, not a determined sender.
@@ -182,7 +199,7 @@ these limit casual misuse, not a determined sender.
 - `api_keys`, `access_log`: the keys (hashed) and the requests made with them.
 - `webhooks`, `webhook_deliveries`: the webhooks and each delivery with its attempts.
 - `attachments`: one row per screenshot with its size and `object_key`.
-- Objects are stored as `<project>/<report id>/<attachment id>.png`.
+- Objects are stored as `<project>/<report id>/<attachment id>-<random>.png`.
 
 Text is scrubbed of JWTs, bearer tokens, common API key formats, private keys and
 `password=`-style pairs, and URLs lose credentials and secret-looking query parameters, with the

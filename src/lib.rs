@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderName, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::map_response;
+use axum::response::Response;
 use axum::routing::{get, post};
 use object_store::ObjectStore;
 use sqlx::PgPool;
@@ -29,6 +31,9 @@ pub static MIGRATOR: Migrator = sqlx::migrate!();
 
 const ACCESS_LOG_DAYS: i32 = 90;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+    style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; \
+    base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 pub struct AppState {
     pub db: PgPool,
@@ -78,6 +83,16 @@ pub fn build_router(state: Arc<AppState>, max_body_bytes: usize) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
+async fn harden(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers
+        .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CONTENT_SECURITY_POLICY));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
 /// The admin listener: the admin API trusting the gateway's client certificate header, and the
 /// web UI.
 pub fn build_admin_router(state: Arc<AppState>) -> Router {
@@ -86,6 +101,7 @@ pub fn build_admin_router(state: Arc<AppState>) -> Router {
         .fallback(ui::serve)
         .with_state(state.clone())
         .merge(admin::router(state, true))
+        .layer(map_response(harden))
         .layer(TraceLayer::new_for_http())
 }
 

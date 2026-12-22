@@ -119,6 +119,10 @@ async fn call(
 async fn device(app: &App, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let mut request = request(method, path, None, body.as_ref());
     request.headers_mut().insert(auth::XFCC_HEADER, XFCC.parse().unwrap());
+    request.headers_mut().insert(auth::ADMIN_HEADER, "1".parse().unwrap());
+    if body.is_some() {
+        request.headers_mut().insert("content-type", "application/json".parse().unwrap());
+    }
     let reply = send(&app.admin, request).await;
     (reply.status, reply.json())
 }
@@ -285,6 +289,213 @@ async fn keys_are_created_once_hashed_and_die_when_revoked_or_expired() {
         call(&app, Method::GET, "/v1/admin/me", &expiring, None).await.0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn a_project_admin_manages_only_keys_and_log_entries_of_its_projects() {
+    let Some(app) = app().await else { return };
+    let (mine, theirs) = (unique("fenced"), unique("fenced-other"));
+    let admin = key(&app, "fenced-admin", &[&mine], &["admin"]).await;
+    let own = key(&app, "fenced-own", &[&mine], READ).await;
+    let other = key(&app, "fenced-other", &[&theirs], READ).await;
+    let mixed = key(&app, "fenced-mixed", &[&mine, &theirs], READ).await;
+    let global = key(&app, "fenced-global", &["*"], READ).await;
+    for token in [&own, &other, &mixed, &global] {
+        assert_eq!(call(&app, Method::GET, "/v1/admin/me", token, None).await.0, StatusCode::OK);
+    }
+    let id_of = |name: &str| {
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM api_keys WHERE name = $1")
+            .bind(unique(name))
+            .fetch_one(&app.db)
+    };
+    let names = |listed: &Value, key: &str| -> Vec<String> {
+        let mut names: Vec<String> = listed[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| {
+                k[if key == "keys" { "name" } else { "key_name" }].as_str().unwrap().to_owned()
+            })
+            .filter(|name| name.starts_with("fenced-") && name.ends_with(&unique("")))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+
+    let (status, listed) = call(&app, Method::GET, "/v1/admin/keys", &admin, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names(&listed, "keys"), [unique("fenced-admin"), unique("fenced-own")]);
+    let (_, everything) = device(&app, Method::GET, "/v1/admin/keys", None).await;
+    assert_eq!(names(&everything, "keys").len(), 5);
+
+    let (status, log) = call(&app, Method::GET, "/v1/admin/access?limit=200", &admin, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(names(&log, "entries"), [unique("fenced-admin"), unique("fenced-own")]);
+    let foreign = format!("/v1/admin/access?key={}", id_of("fenced-other").await.unwrap());
+    let (_, log) = call(&app, Method::GET, &foreign, &admin, None).await;
+    assert_eq!(log["entries"], json!([]));
+    let (_, log) = device(&app, Method::GET, &foreign, None).await;
+    assert_eq!(log["entries"].as_array().unwrap().len(), 1);
+
+    for name in ["fenced-other", "fenced-mixed", "fenced-global"] {
+        let path = format!("/v1/admin/keys/{}", id_of(name).await.unwrap());
+        assert_eq!(call(&app, Method::DELETE, &path, &admin, None).await.0, StatusCode::NOT_FOUND);
+    }
+    for token in [&other, &mixed, &global] {
+        assert_eq!(call(&app, Method::GET, "/v1/admin/me", token, None).await.0, StatusCode::OK);
+    }
+    let path = format!("/v1/admin/keys/{}", id_of("fenced-own").await.unwrap());
+    assert_eq!(call(&app, Method::DELETE, &path, &admin, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        call(&app, Method::GET, "/v1/admin/me", &own, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn a_cross_site_form_cannot_act_with_the_client_certificate() {
+    let Some(app) = app().await else { return };
+    let project = unique("csrf");
+    let hook = json!({ "name": unique("csrf"), "project": project, "url": "http://127.0.0.1:9/hook",
+        "events": ["report.created"], "z": "=" });
+    let post = |headers: &[(&str, &str)]| {
+        let body = hook.to_string();
+        let mut request = Request::post("/v1/admin/webhooks")
+            .header(auth::XFCC_HEADER, XFCC)
+            .header("content-length", body.len().to_string());
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.body(Body::from(body)).unwrap()
+    };
+    let cases: [&[(&str, &str)]; 5] = [
+        &[("content-type", "text/plain"), ("sec-fetch-site", "cross-site")],
+        &[("content-type", "application/json"), ("sec-fetch-site", "cross-site")],
+        &[("content-type", "application/x-www-form-urlencoded")],
+        &[("content-type", "text/plain"), ("x-hmm-admin", "1")],
+        &[("content-type", "text/plain"), ("sec-fetch-site", "same-origin")],
+    ];
+    for headers in cases {
+        let reply = send(&app.admin, post(headers)).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{headers:?}");
+        assert_eq!(reply.json(), json!({ "error": "cross-site request refused" }));
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM webhooks WHERE project = $1")
+        .bind(&project)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    let mut revoke = request(Method::DELETE, "/v1/admin/keys/0", None, None);
+    revoke.headers_mut().insert(auth::XFCC_HEADER, XFCC.parse().unwrap());
+    assert_eq!(send(&app.admin, revoke).await.status, StatusCode::FORBIDDEN);
+
+    let reply =
+        send(&app.admin, post(&[("content-type", "application/json"), ("x-hmm-admin", "1")])).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.json());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let mut gone = request(Method::DELETE, &format!("/v1/admin/webhooks/{id}"), None, None);
+    gone.headers_mut().insert(auth::XFCC_HEADER, XFCC.parse().unwrap());
+    gone.headers_mut().insert("sec-fetch-site", "same-origin".parse().unwrap());
+    assert_eq!(send(&app.admin, gone).await.status, StatusCode::NO_CONTENT);
+
+    let token = key(&app, "csrf-bearer", &["*"], &["admin"]).await;
+    let mut bearer =
+        request(Method::DELETE, &format!("/v1/admin/webhooks/{id}"), Some(&token), None);
+    bearer.headers_mut().insert("sec-fetch-site", "cross-site".parse().unwrap());
+    assert_eq!(
+        send(&app.admin, bearer).await.status,
+        StatusCode::NOT_FOUND,
+        "keys are not ambient"
+    );
+}
+
+#[tokio::test]
+async fn a_key_mints_keys_only_within_its_scopes_and_lifetime() {
+    let Some(app) = app().await else { return };
+    let project = unique("minting");
+    let limited = key(&app, "minting-admin", &[&project], &["admin"]).await;
+    let soon = chrono::Utc::now() + chrono::Duration::days(1);
+    sqlx::query("UPDATE api_keys SET expires_at = $2 WHERE name = $1")
+        .bind(unique("minting-admin"))
+        .bind(soon)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let new = |name: &str, scopes: &[&str], expires: Option<chrono::DateTime<chrono::Utc>>| json!({ "name": unique(name), "projects": [project], "scopes": scopes, "expires_at": expires });
+    let later = soon + chrono::Duration::days(30);
+    let refused = [
+        new("minting-reader", &["reports:read", "admin"], Some(soon)),
+        new("minting-forever", &["admin"], None),
+        new("minting-longer", &["admin"], Some(later)),
+    ];
+    for body in refused {
+        let (status, reply) =
+            call(&app, Method::POST, "/v1/admin/keys", &limited, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body} {reply}");
+    }
+    let within = new("minting-ok", &["admin"], Some(soon - chrono::Duration::hours(1)));
+    assert_eq!(
+        call(&app, Method::POST, "/v1/admin/keys", &limited, Some(within)).await.0,
+        StatusCode::CREATED
+    );
+
+    let unbounded = key(&app, "minting-root", &["*"], &["admin", "reports:read"]).await;
+    let body = new("minting-root-child", &["reports:read"], Some(later));
+    assert_eq!(
+        call(&app, Method::POST, "/v1/admin/keys", &unbounded, Some(body)).await.0,
+        StatusCode::CREATED
+    );
+    let body = new("minting-root-forever", &["reports:read"], None);
+    assert_eq!(
+        call(&app, Method::POST, "/v1/admin/keys", &unbounded, Some(body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let body = new("minting-device", &["reports:read", "attachments:read"], None);
+    assert_eq!(
+        device(&app, Method::POST, "/v1/admin/keys", Some(body)).await.0,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn a_failed_access_log_write_keeps_the_answer() {
+    let Some(app) = app().await else { return };
+    let token = key(&app, "unlogged", &["*"], &["admin"]).await;
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE name = $1")
+        .bind(unique("unlogged"))
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let trigger = format!("refuse_log_{}", std::process::id());
+    for statement in [
+        "CREATE OR REPLACE FUNCTION refuse_log() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN RAISE EXCEPTION 'access log unavailable'; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER {trigger} BEFORE INSERT ON access_log FOR EACH ROW \
+             WHEN (NEW.key_id = '{id}') EXECUTE FUNCTION refuse_log()"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&app.db).await.unwrap();
+    }
+    let body = json!({ "name": unique("unlogged-child"), "projects": ["x"], "scopes": ["admin"],
+        "expires_at": chrono::Utc::now() + chrono::Duration::days(1) });
+    let (status, created) = call(&app, Method::POST, "/v1/admin/keys", &token, Some(body)).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger} ON access_log")))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created["token"].as_str().is_some_and(|t| t.starts_with("hmm_")));
+    let logged: i64 = sqlx::query_scalar("SELECT count(*) FROM access_log WHERE key_id = $1")
+        .bind(id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(logged, 0);
 }
 
 #[tokio::test]
@@ -746,6 +957,16 @@ async fn the_ui_is_served_on_the_admin_listener_only() {
         assert_eq!(reply.status, StatusCode::OK, "{path}");
         assert_eq!(reply.headers["content-type"], "text/html", "{path}");
         assert!(reply.bytes.starts_with(b"<!doctype html>"), "{path}");
+    }
+    for path in ["/", "/reports/cctui/r_8f2a91", "/v1/admin/me"] {
+        let headers = get(&app.admin, path).await.headers;
+        let csp = headers["content-security-policy"].to_str().unwrap();
+        for directive in ["script-src 'self';", "object-src 'none'", "frame-ancestors 'none'"] {
+            assert!(csp.contains(directive), "{path}: {csp}");
+        }
+        assert!(!csp.contains("unsafe-eval") && !csp.contains("script-src 'self' 'unsafe"));
+        assert_eq!(headers["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(headers["x-frame-options"], "DENY", "{path}");
     }
     let script = get(&app.admin, "/assets/app.js").await;
     assert_eq!(script.status, StatusCode::OK);

@@ -8,12 +8,12 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use object_store::path::Path;
-use object_store::{ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use serde_json::{Value, json};
 use sqlx::types::Json as Jsonb;
 
-use crate::policy::Denied;
-use crate::{AppState, envelope, events, redact, webhook};
+use crate::policy::{self, Denied};
+use crate::{AppState, auth, envelope, events, redact, webhook};
 
 pub const KEY_HEADER: &str = "x-hmm-key";
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -69,7 +69,7 @@ fn blobs_of(report: &mut Value, project: &str, id: &str) -> Result<Vec<Blob>, Re
             .filter(|bytes| bytes.starts_with(PNG_MAGIC))
             .ok_or(Reject::new(StatusCode::BAD_REQUEST, "an attachment is not a PNG image"))?;
         let attachment_id = attachment["id"].as_str().unwrap_or_default().to_owned();
-        let key = format!("{project}/{id}/{attachment_id}.png");
+        let key = format!("{project}/{id}/{attachment_id}-{}.png", auth::random_alnum(8));
         let entry = attachment.as_object_mut().expect("validated as an object");
         entry.remove("data");
         entry.insert("bytes".into(), json!(data.len()));
@@ -85,15 +85,40 @@ fn blobs_of(report: &mut Value, project: &str, id: &str) -> Result<Vec<Blob>, Re
     Ok(blobs)
 }
 
+async fn forget(blobs: &dyn ObjectStore, keys: &[Path]) {
+    for key in keys {
+        if let Err(err) = blobs.delete(key).await {
+            tracing::error!(error = ?err, %key, "removing an attachment left by a failed report");
+        }
+    }
+}
+
+/// Uploads the attachments inside the report's transaction, so a report is either stored with all
+/// its images or leaves nothing behind.
 async fn store(
-    db: &sqlx::PgPool,
+    state: &AppState,
     report: &Value,
     blobs: &[Blob],
     origin: Option<&str>,
 ) -> anyhow::Result<u64> {
+    let mut uploaded = Vec::new();
+    let stored = store_rows(state, report, blobs, origin, &mut uploaded).await;
+    if stored.is_err() {
+        forget(state.blobs.as_ref(), &uploaded).await;
+    }
+    stored
+}
+
+async fn store_rows(
+    state: &AppState,
+    report: &Value,
+    blobs: &[Blob],
+    origin: Option<&str>,
+    uploaded: &mut Vec<Path>,
+) -> anyhow::Result<u64> {
     let project = report["project"].as_str().unwrap_or_default();
     let id = report["id"].as_str().unwrap_or_default();
-    let mut tx = db.begin().await?;
+    let mut tx = state.db.begin().await?;
     let inserted = sqlx::query(
         "INSERT INTO reports (project, id, kind, category, fingerprint, comment, page_url, \
          client_name, client_version, created_at, origin, envelope) \
@@ -135,9 +160,30 @@ async fn store(
         let received = json!({ "attachments": blobs.len(), "bytes": bytes });
         events::record(&mut *tx, project, id, events::SYSTEM, "received", received).await?;
         queued = webhook::enqueue(&mut tx, project, id, webhook::CREATED, json!({})).await?;
+        for blob in blobs {
+            let key = Path::from(blob.key.as_str());
+            state.blobs.put(&key, PutPayload::from(blob.data.clone())).await?;
+            uploaded.push(key);
+        }
     }
     tx.commit().await?;
     Ok(queued)
+}
+
+/// Bytes kept for every project and for this one: attachments plus the stored envelopes.
+async fn stored_bytes(db: &sqlx::PgPool, project: &str) -> sqlx::Result<(u64, u64)> {
+    let (total, mine): (i64, i64) = sqlx::query_as(
+        "SELECT \
+           (SELECT COALESCE(SUM(bytes), 0)::bigint FROM attachments) \
+             + (SELECT COALESCE(SUM(pg_column_size(envelope)), 0)::bigint FROM reports), \
+           (SELECT COALESCE(SUM(bytes), 0)::bigint FROM attachments WHERE project = $1) \
+             + (SELECT COALESCE(SUM(pg_column_size(envelope)), 0)::bigint FROM reports WHERE project = $1)",
+    )
+    .bind(project)
+    .fetch_one(db)
+    .await?;
+    let bytes = |n: i64| u64::try_from(n).unwrap_or(0);
+    Ok((bytes(total), bytes(mine)))
 }
 
 pub async fn receive(
@@ -173,7 +219,8 @@ pub async fn receive(
             },
         )
     })?;
-    if !state.limiter.allow(state.policy.rate_per_minute, &project, address.unwrap_or("-")) {
+    let bucket = policy::rate_key(address.unwrap_or("-"));
+    if !state.limiter.allow(state.policy.rate_per_minute, &project, &bucket) {
         return Err(Reject::new(StatusCode::TOO_MANY_REQUESTS, "too many reports"));
     }
 
@@ -188,29 +235,22 @@ pub async fn receive(
         return Ok((StatusCode::OK, Json(json!({ "id": id, "duplicate": true }))).into_response());
     }
 
-    if let Some(budget) = state.policy.storage_budget_bytes {
-        let used: i64 =
-            sqlx::query_scalar("SELECT COALESCE(SUM(bytes), 0)::bigint FROM attachments")
-                .fetch_one(&state.db)
-                .await
-                .map_err(|e| internal("measuring storage")(e.into()))?;
-        if u64::try_from(used).unwrap_or(u64::MAX) >= budget {
-            return Err(Reject::new(StatusCode::INSUFFICIENT_STORAGE, "storage budget reached"));
-        }
-    }
-
     redact::envelope(&mut report);
     let blobs = blobs_of(&mut report, &project, &id)?;
-    for blob in &blobs {
-        state
-            .blobs
-            .put(&Path::from(blob.key.as_str()), PutPayload::from(blob.data.clone()))
-            .await
-            .map_err(|e| internal("storing an attachment")(e.into()))?;
+    let incoming =
+        blobs.iter().map(|blob| blob.data.len()).sum::<usize>() + report.to_string().len();
+    let incoming = u64::try_from(incoming).unwrap_or(u64::MAX);
+    let (total, mine) = stored_bytes(&state.db, &project)
+        .await
+        .map_err(|e| internal("measuring storage")(e.into()))?;
+    let over = |used: u64, budget: u64| used >= budget || used.saturating_add(incoming) > budget;
+    if over(total, state.policy.storage_budget_bytes)
+        || over(mine, state.policy.project_budget(&project))
+    {
+        return Err(Reject::new(StatusCode::INSUFFICIENT_STORAGE, "storage budget reached"));
     }
-
     let queued =
-        store(&state.db, &report, &blobs, origin).await.map_err(internal("storing the report"))?;
+        store(&state, &report, &blobs, origin).await.map_err(internal("storing the report"))?;
     if queued > 0 {
         state.wake.notify_one();
     }

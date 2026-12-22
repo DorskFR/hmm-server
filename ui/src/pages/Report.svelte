@@ -31,7 +31,15 @@
 	import ErrorState from '../lib/components/ErrorState.svelte';
 	import EventRow from '../lib/components/EventRow.svelte';
 	import StatusBadge from '../lib/components/StatusBadge.svelte';
-	import { errorText, formatBytes, kindTone, STATUSES, sentence, statusLabel } from '../lib/labels.ts';
+	import {
+		errorText,
+		formatBytes,
+		kindTone,
+		STATUSES,
+		sentence,
+		statusLabel,
+		webHref,
+	} from '../lib/labels.ts';
 	import { Resource } from '../lib/query.svelte.ts';
 	import { projects } from '../lib/session.svelte.ts';
 
@@ -136,10 +144,13 @@
 <svelte:head><title>{project} {id} · hmm admin</title></svelte:head>
 
 {#snippet pageLink()}
-	{#if r?.page_url}
-		<Link href={r.page_url} target="_blank" rel="noreferrer" underline="always" class="wrap">
-			{r.page_url}
+	{@const href = webHref(r?.page_url)}
+	{#if href}
+		<Link {href} target="_blank" rel="noreferrer" underline="always" class="wrap">
+			{r?.page_url}
 		</Link>
+	{:else if r?.page_url}
+		<Text wrap="anywhere">{r.page_url}</Text>
 	{:else}
 		<Text tone="faint">Not sent</Text>
 	{/if}

@@ -89,3 +89,13 @@ export function errorText(error: unknown): string {
 	}
 	return error instanceof Error ? error.message : 'Something went wrong.';
 }
+
+export const webHref = (url: string | null | undefined): string | undefined => {
+	if (!url) return undefined;
+	try {
+		const parsed = new URL(url);
+		return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : undefined;
+	} catch {
+		return undefined;
+	}
+};

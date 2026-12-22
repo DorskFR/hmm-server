@@ -156,6 +156,9 @@ Projects the caller can see that have reports or are in the policy, with counts 
 
 ## Keys (`admin`)
 
+A key limited to some projects sees, revokes and reads the access log of only the keys whose
+projects are all among its own. Other keys answer `404`.
+
 ### `GET /v1/admin/keys`
 
 ```json
@@ -170,11 +173,13 @@ Body: `{"name", "projects", "scopes", "expires_at"?}`. `201` with the key plus
 `"token": "hmm_<prefix>_<secret>"`. The token is never returned again.
 
 `400` with `details` when a field is invalid, `409` when a key that is not revoked already has the
-name (events and claims identify a key by it), `403` when a key asks for projects beyond its own.
+name (events and claims identify a key by it), `403` when a key asks for projects or scopes beyond
+its own. A key must also set `expires_at`, no later than its own expiry when it has one; only the
+client certificate and the command line create keys that never expire.
 
 ### `DELETE /v1/admin/keys/{id}`
 
-Revokes. `204`.
+Revokes. `204`, or `404` for an unknown key or one beyond the caller's projects.
 
 ## Access log (`admin`)
 
@@ -184,7 +189,7 @@ Revokes. `204`.
 { "entries": [ { "at", "key_id", "key_name", "method", "path", "status", "remote_addr" } ], "next_cursor": null }
 ```
 
-Newest first. Entries older than 90 days are deleted.
+Newest first, only for the keys the caller sees. Entries older than 90 days are deleted.
 
 ## Webhooks (`admin`)
 

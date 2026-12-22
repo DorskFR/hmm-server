@@ -1,19 +1,41 @@
 //! Structural validation of a report against `schema/envelope.v1.json`, the schema published by
-//! `@dorsk/hmm`, plus the three rules a JSON schema cannot express.
+//! `@dorsk/hmm`, plus the rules that schema leaves out.
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
+use chrono::{DateTime, Datelike};
 use jsonschema::Validator;
 use serde_json::Value;
 
 const CONTEXT_CHARS: usize = 16_000;
+const SCRIPT_URL: &str = "javascript:, data: and vbscript: URLs are not allowed";
 
 static SCHEMA: LazyLock<Validator> = LazyLock::new(|| {
     let schema: Value = serde_json::from_str(include_str!("../schema/envelope.v1.json"))
         .expect("the embedded schema is JSON");
     jsonschema::validator_for(&schema).expect("the embedded schema is valid")
 });
+
+/// Browsers ignore tabs and newlines anywhere in a URL and leading whitespace or controls.
+fn is_script_url(text: &str) -> bool {
+    let cleaned: String = text.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    let cleaned = cleaned.trim_start_matches(|c: char| c <= ' ');
+    let Some((scheme, _)) = cleaned.split_once(':') else { return false };
+    let is_scheme = !scheme.is_empty()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    is_scheme
+        && ["javascript", "data", "vbscript"].iter().any(|bad| scheme.eq_ignore_ascii_case(bad))
+}
+
+fn has_nul(value: &Value) -> bool {
+    match value {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(list) => list.iter().any(has_nul),
+        Value::Object(map) => map.iter().any(|(key, value)| key.contains('\0') || has_nul(value)),
+        _ => false,
+    }
+}
 
 /// Returns every problem found, as `path: message`.
 pub fn validate(envelope: &Value) -> Result<(), Vec<String>> {
@@ -31,6 +53,22 @@ pub fn validate(envelope: &Value) -> Result<(), Vec<String>> {
         errors.push(format!(
             "envelope/context: must serialise to at most {CONTEXT_CHARS} characters"
         ));
+    }
+
+    if envelope["page"]["url"].as_str().is_some_and(is_script_url) {
+        errors.push(format!("envelope/page/url: {SCRIPT_URL}"));
+    }
+    for (i, item) in envelope["items"].as_array().into_iter().flatten().enumerate() {
+        if item["url"].as_str().is_some_and(is_script_url) {
+            errors.push(format!("envelope/items/{i}/url: {SCRIPT_URL}"));
+        }
+    }
+    let created = envelope["createdAt"].as_str().unwrap_or_default();
+    if !DateTime::parse_from_rfc3339(created).is_ok_and(|at| at.year() >= 1) {
+        errors.push("envelope/createdAt: is not a valid date".to_owned());
+    }
+    if has_nul(envelope) {
+        errors.push("envelope: text must not contain NUL characters".to_owned());
     }
 
     let mut ids = HashSet::new();
@@ -142,6 +180,46 @@ mod tests {
         rejected(|e| e["items"][0]["attachment"] = json!("ghost"), "does not match an attachment");
         rejected(|e| e["attachments"][1]["id"] = json!("att-1"), "is duplicated");
         rejected(|e| e["context"] = json!({ "blob": "x".repeat(16_000) }), "must serialise");
+    }
+
+    #[test]
+    fn script_urls_are_refused_and_other_schemes_kept() {
+        for url in [
+            "javascript:alert(document.domain)",
+            "JaVaScRiPt:alert(1)",
+            " \t java\nscript:alert(1)",
+            "\u{1}javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "VBScript:msgbox(1)",
+        ] {
+            rejected(|e| e["page"]["url"] = json!(url), "envelope/page/url: javascript:");
+            rejected(|e| e["items"][1]["url"] = json!(url), "envelope/items/1/url: javascript:");
+        }
+        for url in [
+            "https://example.com/a?b=1#c",
+            "http://localhost:5173/",
+            "capacitor://localhost/home",
+            "app://bundle/index.html",
+            "file:///Users/me/index.html",
+            "/relative/path",
+            "datastore",
+            "",
+        ] {
+            let mut e = sample();
+            e["page"]["url"] = json!(url);
+            e["items"][0]["url"] = json!(url);
+            assert_eq!(validate(&e), Ok(()), "{url}");
+        }
+    }
+
+    #[test]
+    fn impossible_dates_and_nul_characters_are_refused() {
+        for date in ["2026-02-30T00:00:00Z", "2026-13-01T00:00:00Z", "0000-01-01T00:00:00Z"] {
+            rejected(|e| e["createdAt"] = json!(date), "envelope/createdAt: is not a valid date");
+        }
+        rejected(|e| e["comment"] = json!("a\u{0}b"), "NUL");
+        rejected(|e| e["context"] = json!({ "k\u{0}": "v" }), "NUL");
+        rejected(|e| e["page"]["title"] = json!("\u{0}"), "NUL");
     }
 
     #[test]

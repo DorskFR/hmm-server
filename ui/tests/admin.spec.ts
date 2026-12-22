@@ -96,6 +96,28 @@ test('report: change status, add a note, release the claim; the timeline follows
 	await expect(page.getByRole('list', { name: 'Activity' }).getByRole('listitem')).toHaveCount(8);
 });
 
+test('report: a page url that is not http or https is shown as text, never as a link', async ({
+	page,
+}) => {
+	const report = '**/v1/admin/reports/cctui/r_8f2a91';
+	for (const url of ['javascript:alert(document.domain)', 'data:text/html,<b>x</b>']) {
+		await page.unroute(report);
+		await page.route(report, async (route) => {
+			const response = await route.fetch();
+			await route.fulfill({ response, json: { ...(await response.json()), page_url: url } });
+		});
+		await page.goto('/reports/cctui/r_8f2a91');
+		await expect(page.getByText(url, { exact: true })).toBeVisible();
+		await expect(page.getByRole('link', { name: url })).toHaveCount(0);
+		await expect(page.locator('a[href^="javascript:"], a[href^="data:"]')).toHaveCount(0);
+	}
+
+	await page.unroute(report);
+	await page.goto('/reports/cctui/r_8f2a91');
+	const link = page.getByRole('link', { name: /^https:\/\// });
+	await expect(link).toHaveAttribute('href', /^https:\/\//);
+});
+
 test('keys: create shows the token once, a duplicate name is refused, revoke asks first', async ({
 	page,
 }) => {
