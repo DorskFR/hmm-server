@@ -125,7 +125,7 @@
 		color: var(--text-muted);
 	}
 	.page {
-		padding: var(--sp-5) var(--sp-5) var(--sp-10);
+		padding: var(--sp-4) var(--sp-4) var(--sp-10);
 		max-width: 100rem;
 	}
 	@media (max-width: 39.999rem) {

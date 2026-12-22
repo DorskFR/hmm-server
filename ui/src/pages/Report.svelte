@@ -205,7 +205,7 @@
 		</Cluster>
 
 		<div class="layout">
-			<Stack gap="var(--sp-5)">
+			<Stack gap="var(--sp-4)">
 				<Card>
 					{#if r.comment.trim()}
 						<Text as="p" measure class="comment">{r.comment}</Text>
@@ -394,7 +394,7 @@
 	.layout {
 		display: grid;
 		grid-template-columns: minmax(0, 1fr);
-		gap: var(--sp-5);
+		gap: var(--sp-4);
 		align-items: start;
 	}
 	@media (min-width: 64rem) {
