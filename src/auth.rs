@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
@@ -24,6 +24,7 @@ pub const ADMIN: &str = "admin";
 pub const SCOPES: [&str; 4] = [READ, ATTACHMENTS, TRIAGE, ADMIN];
 
 pub const XFCC_HEADER: &str = "x-forwarded-client-cert";
+pub const ADMIN_HEADER: &str = "x-hmm-admin";
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const ALL_PROJECTS: &str = "*";
 
@@ -33,6 +34,7 @@ pub struct Caller {
     pub key_id: Option<Uuid>,
     pub scopes: Vec<String>,
     pub projects: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 impl Caller {
@@ -42,6 +44,7 @@ impl Caller {
             key_id: None,
             scopes: SCOPES.iter().map(|&s| s.to_owned()).collect(),
             projects: vec![ALL_PROJECTS.to_owned()],
+            expires_at: None,
         }
     }
 
@@ -219,6 +222,7 @@ struct LiveKey {
     name: String,
     projects: Vec<String>,
     scopes: Vec<String>,
+    expires_at: Option<DateTime<Utc>>,
     last_used_at: Option<DateTime<Utc>>,
 }
 
@@ -227,7 +231,7 @@ async fn key_caller(db: &PgPool, token: &str) -> Result<Caller, ApiError> {
         return Err(ApiError::unauthorized());
     }
     let key: Option<LiveKey> = sqlx::query_as(
-        "SELECT id, name, projects, scopes, last_used_at FROM api_keys \
+        "SELECT id, name, projects, scopes, expires_at, last_used_at FROM api_keys \
          WHERE hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
     )
     .bind(hash_token(token))
@@ -245,6 +249,7 @@ async fn key_caller(db: &PgPool, token: &str) -> Result<Caller, ApiError> {
         key_id: Some(key.id),
         scopes: key.scopes,
         projects: key.projects,
+        expires_at: key.expires_at,
     })
 }
 
@@ -280,11 +285,41 @@ async fn identify(gate: &Gate, headers: &HeaderMap) -> Result<Caller, ApiError> 
     Err(ApiError::unauthorized())
 }
 
+/// A browser presents the client certificate on any request to the admin host, including one a
+/// page on another site makes it send. Such a page cannot set a custom header without a preflight,
+/// which is never answered, nor fake `Sec-Fetch-Site`.
+fn same_site(request: &Request) -> Result<(), ApiError> {
+    if matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Ok(());
+    }
+    let headers = request.headers();
+    let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    let from_ui =
+        value(ADMIN_HEADER) == Some("1") || value("sec-fetch-site") == Some("same-origin");
+    let has_body = value(CONTENT_LENGTH.as_str()).is_some_and(|len| len != "0")
+        || headers.contains_key(TRANSFER_ENCODING);
+    let json = value(CONTENT_TYPE.as_str()).is_some_and(|kind| {
+        kind.split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if from_ui && (json || !has_body) {
+        Ok(())
+    } else {
+        Err(ApiError::new(StatusCode::FORBIDDEN, "cross-site request refused"))
+    }
+}
+
 pub async fn middleware(State(gate): State<Gate>, mut request: Request, next: Next) -> Response {
     let caller = match identify(&gate, request.headers()).await {
         Ok(caller) => caller,
         Err(err) => return err.into_response(),
     };
+    if caller.key_id.is_none()
+        && let Err(err) = same_site(&request)
+    {
+        return err.into_response();
+    }
     let key_id = caller.key_id;
     let method = request.method().to_string();
     let path = request.uri().path().to_owned();
@@ -310,8 +345,7 @@ pub async fn middleware(State(gate): State<Gate>, mut request: Request, next: Ne
         .execute(&gate.state.db)
         .await;
         if let Err(err) = logged {
-            tracing::error!(error = ?err, "writing the access log");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            tracing::error!(error = ?err, %key_id, "writing the access log");
         }
     }
     response

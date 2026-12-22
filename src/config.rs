@@ -71,10 +71,10 @@ pub struct Config {
     pub s3_access_key_id: Option<String>,
     #[arg(long, env = "AWS_SECRET_ACCESS_KEY", hide_env_values = true, global = true)]
     pub s3_secret_access_key: Option<String>,
-    /// JSON policy; see the README. Unset accepts every report.
+    /// JSON policy; see the README. Unset accepts every project and origin.
     #[arg(long, env = "HMM_POLICY", global = true)]
     pub policy: Option<String>,
-    #[arg(long, env = "HMM_MAX_BODY_BYTES", default_value_t = 32 * 1024 * 1024, global = true)]
+    #[arg(long, env = "HMM_MAX_BODY_BYTES", default_value_t = 8 * 1024 * 1024, global = true)]
     pub max_body_bytes: usize,
     /// Comma-separated webhook hosts that may use http and resolve to private addresses.
     #[arg(long, env = "HMM_WEBHOOK_ALLOW_HOSTS", value_delimiter = ',', global = true)]
@@ -121,6 +121,7 @@ mod tests {
             ("0.0.0.0:8080", "0.0.0.0:8081")
         );
         assert_eq!(cli.config.ui_dir, PathBuf::from("/usr/share/hmm-server/ui"));
+        assert_eq!(cli.config.max_body_bytes, 8 * 1024 * 1024);
 
         let cli =
             Cli::try_parse_from(["hmm-server", "serve", "--webhook-allow-hosts", "a.svc,b.svc"])

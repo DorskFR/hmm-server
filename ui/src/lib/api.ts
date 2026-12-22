@@ -130,6 +130,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 			method,
 			headers: {
 				accept: 'application/json',
+				'x-hmm-admin': '1',
 				...(body === undefined ? {} : { 'content-type': 'application/json' }),
 			},
 			body: body === undefined ? undefined : JSON.stringify(body),
