@@ -13,6 +13,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
+use chrono::SubsecRound;
 use hmac::{Hmac, KeyInit, Mac};
 use hmm_server::policy::Policy;
 use hmm_server::{AppState, auth, build_admin_router, build_router, migrate, webhook};
@@ -1470,7 +1471,8 @@ async fn revoking_a_key_revokes_every_key_made_with_it() {
     let project = unique("family");
     let parent = key(&app, "family", &["*"], &["admin"]).await;
     let stranger = key(&app, "family-stranger", &[&project], &["admin"]).await;
-    let soon = chrono::Utc::now() + chrono::Duration::days(9);
+    // Whole seconds: the database rounds to microseconds, and a child may not outlive its parent.
+    let soon = (chrono::Utc::now() + chrono::Duration::days(9)).trunc_subsecs(0);
     let mint = |token: String, name: &str| {
         let body = json!({ "name": unique(name), "projects": [project], "scopes": ["admin"],
             "expires_at": soon });
