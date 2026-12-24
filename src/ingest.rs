@@ -61,10 +61,11 @@ impl IntoResponse for Reject {
     }
 }
 
-fn internal(context: &'static str) -> impl Fn(anyhow::Error) -> Reject {
+/// The database or the object store failed: the report is fine and the sender should try again.
+fn unavailable(context: &'static str) -> impl Fn(anyhow::Error) -> Reject {
     move |err| {
         tracing::error!(error = ?err, "{context}");
-        Reject::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        Reject::new(StatusCode::SERVICE_UNAVAILABLE, "storage unavailable")
     }
 }
 
@@ -385,7 +386,7 @@ pub async fn receive(
             .bind(&id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| internal("looking up the report")(e.into()))?;
+            .map_err(|e| unavailable("looking up the report")(e.into()))?;
     if known.is_some() {
         return Ok((StatusCode::OK, Json(json!({ "id": id, "duplicate": true }))).into_response());
     }
@@ -396,7 +397,7 @@ pub async fn receive(
     // Only spares the upload: what counts is the check made when the rows are written.
     let used = Usage::read(&state.db, &project)
         .await
-        .map_err(|e| internal("measuring storage")(e.into()))?;
+        .map_err(|e| unavailable("measuring storage")(e.into()))?;
     if used.plus(incoming).over(&state.policy, &project) {
         return Err(Reject::full());
     }
@@ -421,7 +422,7 @@ pub async fn receive(
         .await
         .map_err(anyhow::Error::from)
         .and_then(|stored| stored)
-        .map_err(internal("storing the report"))?;
+        .map_err(unavailable("storing the report"))?;
     let queued = match stored {
         Stored::Kept { queued } => queued,
         Stored::Duplicate => 0,

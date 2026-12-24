@@ -301,7 +301,7 @@ async fn a_failed_upload_stores_nothing_and_a_retry_succeeds() {
     };
     let report = report("unwritable");
     let id = report["id"].as_str().unwrap().to_owned();
-    assert_eq!(send(&app, &report).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(send(&app, &report).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(stored(&app, &report).await, 0);
     let rows: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM attachments WHERE project = 'unwritable' AND report_id = $1) \
@@ -365,7 +365,7 @@ async fn a_sender_that_disconnects_mid_upload_leaves_a_whole_report() {
 async fn an_upload_that_times_out_leaves_no_object_behind() {
     let Some(app) = app_on(None, slow_store(Duration::from_millis(1800))).await else { return };
     let report = report("times-out");
-    assert_eq!(send(&app, &report).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(send(&app, &report).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(stored(&app, &report).await, 0);
     assert_eq!(objects(&app).await, 0, "the first image had been written");
 }
@@ -494,7 +494,7 @@ async fn a_report_that_is_not_kept_does_not_use_the_allowance() {
     };
     let report = report("allowance-failed");
     for _ in 0..5 {
-        assert_eq!(send(&app, &report).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(send(&app, &report).await.0, StatusCode::SERVICE_UNAVAILABLE);
     }
     std::fs::remove_file(dir.join("allowance-failed")).unwrap();
     assert_eq!(send(&app, &report).await.0, StatusCode::ACCEPTED);
