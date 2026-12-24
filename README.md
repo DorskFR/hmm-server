@@ -52,6 +52,7 @@ x-hmm-key: <project key>
 | `401` | No `x-hmm-key`. |
 | `403`, `429`, `507` | Refused by the policy. `429` carries `Retry-After`. |
 | `413` | Larger than `HMM_MAX_BODY_BYTES`. |
+| `503` | Postgres or the object store failed. Nothing was stored; send the report again. |
 
 Any origin may call it: the CORS preflight is answered for `content-type` and `x-hmm-key`, and no
 credentials are used. `GET /healthz` answers `200` when Postgres is reachable.
