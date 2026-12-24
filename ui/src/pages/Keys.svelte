@@ -283,7 +283,7 @@
 		open
 		tone="danger"
 		title="Revoke {key.name}?"
-		message="Requests using this key are refused at once. A revoked key cannot be restored; create a new one instead."
+		message="Requests using this key, or a key that was created with it, are refused at once. A revoked key cannot be restored; create a new one instead."
 		confirmLabel="Revoke key"
 		onconfirm={() => revoke(key)}
 		oncancel={() => (revoking = null)}

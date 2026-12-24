@@ -57,6 +57,16 @@ impl Caller {
         if self.has(scope) { Ok(()) } else { Err(ApiError::forbidden()) }
     }
 
+    /// The name a key created by this caller gets. A caller that sees only some projects creates
+    /// names under its own, so that a name already taken says nothing about keys it cannot see.
+    #[must_use]
+    pub fn key_name(&self, name: &str) -> String {
+        match (self.visible(), self.actor.strip_prefix("key:")) {
+            (Some(_), Some(own)) => format!("{own}/{name}"),
+            _ => name.to_owned(),
+        }
+    }
+
     #[must_use]
     pub fn sees(&self, project: &str) -> bool {
         self.projects.iter().any(|p| p == ALL_PROJECTS || p == project)
@@ -149,6 +159,8 @@ pub struct Key {
     pub prefix: String,
     pub projects: Vec<String>,
     pub scopes: Vec<String>,
+    /// The key that created this one; revoking it revokes this one too.
+    pub parent_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -166,6 +178,11 @@ pub fn validate_key(name: &str, projects: &[String], scopes: &[String]) -> Vec<S
     let mut problems = Vec::new();
     if name.trim().is_empty() || name.len() > 100 || name != name.trim() {
         problems.push("name must be 1 to 100 characters".to_owned());
+    }
+    if name.contains('/') {
+        problems.push(
+            "name must not contain /: it separates a key from the one that made it".to_owned(),
+        );
     }
     if projects.is_empty() {
         problems.push("projects must not be empty".to_owned());
@@ -186,19 +203,30 @@ pub fn validate_key(name: &str, projects: &[String], scopes: &[String]) -> Vec<S
     problems
 }
 
+/// Fails with [`sqlx::Error::RowNotFound`] when `parent` is no longer live.
 pub async fn create_key(
     db: &PgPool,
     name: &str,
     projects: &[String],
     scopes: &[String],
     expires_at: Option<DateTime<Utc>>,
+    parent: Option<Uuid>,
 ) -> sqlx::Result<(Key, String)> {
+    let mut tx = db.begin().await?;
+    if let Some(parent) = parent {
+        // Held until the child is committed, so that revoking the parent meanwhile finds it.
+        sqlx::query("SELECT 1 FROM api_keys WHERE id = $1 AND revoked_at IS NULL FOR SHARE")
+            .bind(parent)
+            .fetch_one(&mut *tx)
+            .await?;
+    }
     let prefix = random_alnum(8);
     let token = format!("hmm_{prefix}_{}", random_alnum(32));
     let key = sqlx::query_as(
-        "INSERT INTO api_keys (name, prefix, hash, projects, scopes, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6) \
-         RETURNING id, name, prefix, projects, scopes, created_at, expires_at, revoked_at, last_used_at",
+        "INSERT INTO api_keys (name, prefix, hash, projects, scopes, expires_at, parent_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         RETURNING id, name, prefix, projects, scopes, parent_id, created_at, expires_at, \
+         revoked_at, last_used_at",
     )
     .bind(name)
     .bind(&prefix)
@@ -206,8 +234,10 @@ pub async fn create_key(
     .bind(projects)
     .bind(scopes)
     .bind(expires_at)
-    .fetch_one(db)
+    .bind(parent)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok((key, token))
 }
 

@@ -20,7 +20,8 @@ use crate::{AppState, events};
 pub const CREATED: &str = "report.created";
 pub const STATUS_CHANGED: &str = "report.status_changed";
 pub const PING: &str = "ping";
-pub const SUBSCRIBABLE: [&str; 2] = [CREATED, STATUS_CHANGED];
+pub const STORAGE_WARNING: &str = "storage.warning";
+pub const SUBSCRIBABLE: [&str; 3] = [CREATED, STATUS_CHANGED, STORAGE_WARNING];
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_secs(5);
@@ -205,6 +206,42 @@ pub async fn enqueue(
     .bind(report_id)
     .bind(payload)
     .execute(&mut *conn)
+    .await?;
+    Ok(queued.rows_affected())
+}
+
+/// A storage budget that has just been half used.
+pub struct StorageWarning {
+    /// `None` for the budget all projects share.
+    pub project: Option<String>,
+    pub used_bytes: u64,
+    pub budget_bytes: u64,
+}
+
+/// Queues a warning for each enabled webhook that wants it: those of the project, or all of them
+/// when it is about the shared budget.
+pub async fn enqueue_storage(
+    conn: &mut PgConnection,
+    warning: &StorageWarning,
+) -> sqlx::Result<u64> {
+    let payload = json!({
+        "event": STORAGE_WARNING,
+        "at": Utc::now(),
+        "storage": {
+            "scope": if warning.project.is_some() { "project" } else { "total" },
+            "used_bytes": warning.used_bytes,
+            "budget_bytes": warning.budget_bytes,
+        },
+    });
+    let queued = sqlx::query(
+        "INSERT INTO webhook_deliveries (webhook_id, event, project, payload) \
+         SELECT id, $1, project, $2 || jsonb_build_object('project', project) FROM webhooks \
+         WHERE enabled AND $1 = ANY(events) AND ($3::text IS NULL OR project = $3)",
+    )
+    .bind(STORAGE_WARNING)
+    .bind(payload)
+    .bind(warning.project.as_deref())
+    .execute(conn)
     .await?;
     Ok(queued.rows_affected())
 }

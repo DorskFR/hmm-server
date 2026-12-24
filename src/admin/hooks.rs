@@ -125,9 +125,11 @@ pub async fn create(
         return Err(ApiError::not_found());
     }
     let secret = format!("whsec_{}", auth::random_alnum(40));
-    let created: Uuid = sqlx::query_scalar(
+    let created: Webhook = sqlx::query_as(
         "INSERT INTO webhooks (name, project, url, events, secret) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+         VALUES ($1, $2, $3, $4, $5) \
+         RETURNING id, name, project, url, events, enabled, created_at, \
+         NULL::timestamptz AS last_at, NULL::integer AS last_status_code, NULL::text AS last_error",
     )
     .bind(new.name.trim())
     .bind(&new.project)
@@ -136,8 +138,8 @@ pub async fn create(
     .bind(&secret)
     .fetch_one(&state.db)
     .await?;
-    tracing::info!(actor = %caller.actor, webhook = %created, "webhook created");
-    let mut webhook = find(&state.db, &caller, &created.to_string()).await?.json();
+    tracing::info!(actor = %caller.actor, webhook = %created.id, "webhook created");
+    let mut webhook = created.json();
     webhook["secret"] = json!(secret);
     Ok((StatusCode::CREATED, Json(webhook)))
 }

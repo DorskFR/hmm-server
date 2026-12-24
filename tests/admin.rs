@@ -13,12 +13,13 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
+use chrono::SubsecRound;
 use hmac::{Hmac, KeyInit, Mac};
 use hmm_server::policy::Policy;
-use hmm_server::{AppState, MIGRATOR, auth, build_admin_router, build_router, webhook};
+use hmm_server::{AppState, auth, build_admin_router, build_router, migrate, webhook};
 use http_body_util::BodyExt;
-use object_store::ObjectStore;
 use object_store::memory::InMemory;
+use object_store::{ObjectStore, ObjectStoreExt};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use sqlx::PgPool;
@@ -37,13 +38,20 @@ struct App {
 }
 
 async fn app_with(allow_local_webhooks: bool, ui_dir: Option<&std::path::Path>) -> Option<App> {
+    app_on(Arc::new(InMemory::new()), allow_local_webhooks, ui_dir).await
+}
+
+async fn app_on(
+    blobs: Arc<dyn ObjectStore>,
+    allow_local_webhooks: bool,
+    ui_dir: Option<&std::path::Path>,
+) -> Option<App> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST is not set, skipping");
         return None;
     };
     let db = PgPoolOptions::new().max_connections(5).connect(&url).await.unwrap();
-    MIGRATOR.run(&db).await.unwrap();
-    let blobs = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+    migrate(&db).await.unwrap();
     let mut state = AppState::new(db.clone(), blobs, Policy::parse(None).unwrap());
     if allow_local_webhooks {
         state.webhooks = webhook::Settings {
@@ -73,7 +81,7 @@ fn unique(name: &str) -> String {
 
 async fn key(app: &App, name: &str, projects: &[&str], scopes: &[&str]) -> String {
     let owned = |items: &[&str]| items.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
-    auth::create_key(&app.db, &unique(name), &owned(projects), &owned(scopes), None)
+    auth::create_key(&app.db, &unique(name), &owned(projects), &owned(scopes), None, None)
         .await
         .unwrap()
         .1
@@ -187,6 +195,7 @@ async fn a_key_is_held_to_its_scopes_and_projects() {
         (Method::DELETE, format!("{report}/claim"), None),
         (Method::POST, format!("{report}/events"), Some(json!({ "note": "hi" }))),
         (Method::GET, format!("{report}/attachments/att-1"), None),
+        (Method::DELETE, report.clone(), None),
         (Method::GET, "/v1/admin/keys".to_owned(), None),
         (Method::GET, "/v1/admin/access".to_owned(), None),
         (Method::GET, "/v1/admin/webhooks".to_owned(), None),
@@ -211,7 +220,8 @@ async fn a_key_is_held_to_its_scopes_and_projects() {
     assert_eq!(
         projects,
         json!({ "projects": [{ "project": mine, "counts":
-            { "new": 1, "triaged": 0, "in_progress": 0, "resolved": 0, "dismissed": 0 } }] })
+            { "new": 1, "triaged": 0, "in_progress": 0, "resolved": 0, "dismissed": 0 },
+            "open_with_ticket": 0 }] })
     );
 
     let admin = key(&app, "scoped-admin", &["*"], &["reports:read", "admin"]).await;
@@ -617,17 +627,17 @@ async fn a_patch_changes_fields_and_writes_an_event_for_each() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         (&report["status"], &report["assignee"], &report["ticket"]),
-        (&json!("resolved"), &json!("claude"), &json!("HMM-2"))
+        (&json!("triaged"), &json!("claude"), &json!("HMM-2"))
     );
     assert_eq!(event_types(&report), ["received", "status", "assigned", "ticket"]);
     let events = report["events"].as_array().unwrap();
     assert!(events[1..].iter().all(|e| e["actor"] == json!(actor)), "{events:?}");
-    assert_eq!(events[1]["data"], json!({ "from": "new", "to": "resolved" }));
+    assert_eq!(events[1]["data"], json!({ "from": "new", "to": "triaged" }));
     assert_eq!(events[2]["data"], json!({ "from": null, "to": "claude" }));
     assert_eq!(events[3]["data"], json!({ "from": null, "to": "HMM-2" }));
 
     let (_, report) =
-        change(json!({ "status": "resolved", "assignee": "claude", "ticket": "HMM-2" })).await;
+        change(json!({ "status": "triaged", "assignee": "claude", "ticket": "HMM-2" })).await;
     assert_eq!(event_types(&report).len(), 4, "nothing changed, nothing logged");
 
     let (_, report) = change(json!({ "assignee": null, "status": "new" })).await;
@@ -659,10 +669,10 @@ async fn a_patch_changes_fields_and_writes_an_event_for_each() {
 }
 
 #[tokio::test]
-async fn attaching_a_ticket_resolves_an_open_report() {
+async fn attaching_a_ticket_takes_a_report_out_of_new_and_never_resolves_it() {
     let Some(app) = app().await else { return };
     let project = unique("ticketed");
-    for id in ["r1", "r2", "r3", "r4"] {
+    for id in ["r1", "r2", "r3", "r4", "r5"] {
         ingest(&app, &project, id).await;
     }
     let token = key(&app, "ticketed", &[&project], AGENT).await;
@@ -675,12 +685,12 @@ async fn attaching_a_ticket_resolves_an_open_report() {
     };
 
     let report = patch("r1", json!({ "ticket": "CCT-1" })).await;
-    assert_eq!((&report["status"], &report["ticket"]), (&json!("resolved"), &json!("CCT-1")));
+    assert_eq!((&report["status"], &report["ticket"]), (&json!("triaged"), &json!("CCT-1")));
     assert_eq!(event_types(&report), ["received", "status", "ticket"]);
-    assert_eq!(report["events"][1]["data"], json!({ "from": "new", "to": "resolved" }));
+    assert_eq!(report["events"][1]["data"], json!({ "from": "new", "to": "triaged" }));
 
     let report = patch("r2", json!({ "status": "in_progress", "ticket": "CCT-2" })).await;
-    assert_eq!(report["status"], json!("resolved"));
+    assert_eq!(report["status"], json!("in_progress"));
 
     let report = patch("r3", json!({ "status": "dismissed", "ticket": "CCT-3" })).await;
     assert_eq!(report["status"], json!("dismissed"));
@@ -692,6 +702,26 @@ async fn attaching_a_ticket_resolves_an_open_report() {
 
     let report = patch("r4", json!({ "ticket": "  " })).await;
     assert_eq!(report["status"], json!("new"), "an empty ticket is no ticket");
+
+    let report = patch("r5", json!({ "status": "new", "ticket": "CCT-2" })).await;
+    assert_eq!(report["status"], json!("triaged"), "a report with a new ticket is not new");
+
+    let list = |query: &'static str| {
+        let url = format!("/v1/admin/reports?project={project}&{query}");
+        let (app, token) = (&app, &token);
+        async move { call(app, Method::GET, &url, token, None).await }
+    };
+    assert_eq!(ids(&list("status=open&has_ticket=true").await.1), ["r5", "r2"]);
+    assert_eq!(ids(&list("has_ticket=true").await.1), ["r5", "r3", "r2"]);
+    assert_eq!(ids(&list("status=open&has_ticket=false").await.1), ["r4", "r1"]);
+    assert_eq!(ids(&list("ticket=CCT-2").await.1), ["r5", "r2"]);
+    assert_eq!(list("has_ticket=maybe").await.0, StatusCode::BAD_REQUEST);
+    let (_, projects) = call(&app, Method::GET, "/v1/admin/projects", &token, None).await;
+    assert_eq!(projects["projects"][0]["open_with_ticket"], json!(2));
+
+    let report = patch("r2", json!({ "status": "resolved" })).await;
+    assert_eq!((&report["status"], &report["ticket"]), (&json!("resolved"), &json!("CCT-2")));
+    assert_eq!(ids(&list("status=open&has_ticket=true").await.1), ["r5"]);
 }
 
 #[tokio::test]
@@ -1351,4 +1381,209 @@ async fn webhooks_to_internal_addresses_are_refused() {
         (&settled[0]["state"], &settled[0]["last_error"], &settled[0]["last_status_code"]),
         (&json!("failed"), &json!("url resolves to a private address"), &Value::Null)
     );
+}
+
+async fn usage(db: &PgPool, project: &str) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE((SELECT bytes FROM storage_usage WHERE project = $1), 0)")
+        .bind(project)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_admin_deletes_a_report_with_its_images_and_frees_its_budget() {
+    let Some(app) = app().await else { return };
+    let (project, other) = (unique("deleted"), unique("deleted-other"));
+    ingest(&app, &project, "r1").await;
+    let one = usage(&app.db, &project).await;
+    ingest(&app, &project, "r2").await;
+    ingest(&app, &other, "r1").await;
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM attachments WHERE project = $1 ORDER BY report_id",
+    )
+    .bind(&project)
+    .fetch_all(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(keys.len(), 4);
+    let there = |key: String| {
+        let blobs = app.state.blobs.clone();
+        async move { blobs.head(&key.into()).await.is_ok() }
+    };
+    let path = format!("/v1/admin/reports/{project}/r2");
+
+    let triage = key(&app, "deleted-triage", &[&project], AGENT).await;
+    assert_eq!(call(&app, Method::DELETE, &path, &triage, None).await.0, StatusCode::FORBIDDEN);
+    let admin = key(&app, "deleted-admin", &[&project], &["admin"]).await;
+    let foreign = format!("/v1/admin/reports/{other}/r1");
+    assert_eq!(call(&app, Method::DELETE, &foreign, &admin, None).await.0, StatusCode::NOT_FOUND);
+    for key in &keys {
+        assert!(there(key.clone()).await);
+    }
+
+    assert_eq!(call(&app, Method::DELETE, &path, &admin, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, Method::DELETE, &path, &admin, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(device(&app, Method::GET, &path, None).await.0, StatusCode::NOT_FOUND);
+    assert!(there(keys[0].clone()).await && there(keys[1].clone()).await, "r1 keeps its images");
+    assert!(!there(keys[2].clone()).await && !there(keys[3].clone()).await);
+    assert_eq!(usage(&app.db, &project).await, one);
+    let last = format!("/v1/admin/reports/{project}/r1");
+    assert_eq!(device(&app, Method::DELETE, &last, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(usage(&app.db, &project).await, 0);
+    assert_eq!(device(&app, Method::GET, &foreign, None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_report_whose_images_cannot_be_removed_stays_and_can_be_deleted_later() {
+    let dir = std::env::temp_dir().join(unique("hmm-store"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = object_store::local::LocalFileSystem::new_with_prefix(&dir).unwrap();
+    let Some(app) = app_on(Arc::new(store), true, None).await else { return };
+    let project = unique("stuck");
+    ingest(&app, &project, "r1").await;
+    let used = usage(&app.db, &project).await;
+    let key: String =
+        sqlx::query_scalar("SELECT max(object_key) FROM attachments WHERE project = $1")
+            .bind(&project)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    let image = dir.join(&key);
+    std::fs::remove_file(&image).unwrap();
+    std::fs::create_dir(&image).unwrap();
+
+    let path = format!("/v1/admin/reports/{project}/r1");
+    let (status, _) = device(&app, Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(device(&app, Method::GET, &path, None).await.0, StatusCode::OK, "it is still there");
+    assert_eq!(usage(&app.db, &project).await, used);
+
+    std::fs::remove_dir(&image).unwrap();
+    assert_eq!(device(&app, Method::DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(usage(&app.db, &project).await, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn revoking_a_key_revokes_every_key_made_with_it() {
+    let Some(app) = app().await else { return };
+    let project = unique("family");
+    let parent = key(&app, "family", &["*"], &["admin"]).await;
+    let stranger = key(&app, "family-stranger", &[&project], &["admin"]).await;
+    // Whole seconds: the database rounds to microseconds, and a child may not outlive its parent.
+    let soon = (chrono::Utc::now() + chrono::Duration::days(9)).trunc_subsecs(0);
+    let mint = |token: String, name: &str| {
+        let body = json!({ "name": unique(name), "projects": [project], "scopes": ["admin"],
+            "expires_at": soon });
+        let app = &app;
+        async move {
+            let (status, made) =
+                call(app, Method::POST, "/v1/admin/keys", &token, Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{made}");
+            made
+        }
+    };
+    let token = |made: &Value| made["token"].as_str().unwrap().to_owned();
+    let child = mint(parent.clone(), "family-child").await;
+    let grandchild = mint(token(&child), "family-grandchild").await;
+    assert_eq!(grandchild["parent_id"], child["id"]);
+    let me = |token: String| {
+        let app = &app;
+        async move { call(app, Method::GET, "/v1/admin/me", &token, None).await.0 }
+    };
+    assert_eq!(me(token(&grandchild)).await, StatusCode::OK);
+
+    let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE name = $1")
+        .bind(unique("family"))
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let path = format!("/v1/admin/keys/{id}");
+    assert_eq!(device(&app, Method::DELETE, &path, None).await.0, StatusCode::NO_CONTENT);
+    for dead in [parent, token(&child), token(&grandchild)] {
+        assert_eq!(me(dead).await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(me(stranger).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_key_made_while_its_parent_is_revoked_does_not_survive() {
+    let Some(app) = app().await else { return };
+    let name = unique("orphaned");
+    key(&app, "orphaned", &["*"], &["admin"]).await;
+    let parent: uuid::Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE name = $1")
+        .bind(&name)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    let mut revoking = app.db.begin().await.unwrap();
+    sqlx::query("UPDATE api_keys SET revoked_at = now() WHERE id = $1")
+        .bind(parent)
+        .execute(&mut *revoking)
+        .await
+        .unwrap();
+    let minting = {
+        let (db, child) = (app.db.clone(), unique("orphaned-child"));
+        let owned = vec!["*".to_owned()];
+        tokio::spawn(async move {
+            auth::create_key(&db, &child, &owned, &["admin".to_owned()], None, Some(parent)).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    revoking.commit().await.unwrap();
+    assert!(matches!(minting.await.unwrap(), Err(sqlx::Error::RowNotFound)));
+}
+
+#[tokio::test]
+async fn a_taken_key_name_tells_a_project_admin_nothing_about_other_projects() {
+    let Some(app) = app().await else { return };
+    let project = unique("names");
+    let admin = key(&app, "names-admin", &[&project], &["admin"]).await;
+    key(&app, "names-secret", &[&unique("names-other")], READ).await;
+    let mint = |name: String| {
+        let body = json!({ "name": name, "projects": [project], "scopes": ["admin"],
+            "expires_at": chrono::Utc::now() + chrono::Duration::days(1) });
+        let (app, admin) = (&app, &admin);
+        async move { call(app, Method::POST, "/v1/admin/keys", admin, Some(body)).await }
+    };
+    let (status, made) = mint(unique("names-secret")).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let expected = format!("{}/{}", unique("names-admin"), unique("names-secret"));
+    assert_eq!(made["name"], json!(expected));
+    assert_eq!(mint(unique("names-secret")).await.0, StatusCode::CONFLICT, "its own name is taken");
+    let (status, body) = mint("a/b".to_owned()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = mint("x".repeat(95)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["details"][0].as_str().unwrap().contains("prefix"), "{body}");
+}
+
+#[tokio::test]
+async fn a_created_webhook_shows_its_secret_without_reading_the_row_again() {
+    let Some(app) = app().await else { return };
+    let project = unique("unreadable");
+    let trigger = format!("drop_webhook_{}", std::process::id());
+    for statement in [
+        "CREATE OR REPLACE FUNCTION drop_webhook() RETURNS trigger LANGUAGE plpgsql \
+         AS $$ BEGIN DELETE FROM webhooks WHERE id = NEW.id; RETURN NULL; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER {trigger} AFTER INSERT ON webhooks FOR EACH ROW \
+             WHEN (NEW.project = '{project}') EXECUTE FUNCTION drop_webhook()"
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement)).execute(&app.db).await.unwrap();
+    }
+    let hook = json!({ "name": "gone", "project": project, "url": "http://127.0.0.1:9/hook",
+        "events": ["report.created"] });
+    let (status, created) = device(&app, Method::POST, "/v1/admin/webhooks", Some(hook)).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger} ON webhooks")))
+        .execute(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created["secret"].as_str().is_some_and(|s| s.starts_with("whsec_")));
+    assert_eq!((&created["name"], &created["enabled"]), (&json!("gone"), &json!(true)));
+    assert_eq!(created["last_delivery"], Value::Null);
 }

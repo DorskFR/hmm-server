@@ -6,7 +6,7 @@ use clap::Parser;
 use hmm_server::config::{Cli, Command, Config, KeyCommand};
 use hmm_server::policy::Policy;
 use hmm_server::{
-    AppState, MIGRATOR, auth, build_admin_router, build_router, run_maintenance, webhook,
+    AppState, auth, build_admin_router, build_router, migrate, run_maintenance, sweep, webhook,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -20,7 +20,7 @@ async fn database(config: &Config) -> anyhow::Result<PgPool> {
         .connect(config.database_url()?)
         .await
         .context("connecting to Postgres")?;
-    MIGRATOR.run(&db).await.context("applying migrations")?;
+    migrate(&db).await.context("applying migrations")?;
     Ok(db)
 }
 
@@ -37,6 +37,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
         tracing::warn!(dir = %state.ui_dir.display(), "no web UI found; / will answer 404");
     }
     tokio::spawn(run_maintenance(state.clone()));
+    tokio::spawn(sweep::run(state.clone(), config.sweep));
 
     let public = TcpListener::bind(&config.bind).await.context("binding HMM_BIND")?;
     let admin = TcpListener::bind(&config.admin_bind).await.context("binding HMM_ADMIN_BIND")?;
@@ -73,22 +74,22 @@ async fn key(config: &Config, command: KeyCommand) -> anyhow::Result<()> {
                 bail!(problems.join("; "));
             }
             let expires_at = expires_in_days.map(|days| Utc::now() + Duration::days(days.into()));
-            let (key, token) = auth::create_key(&db, &name, &projects, &scopes, expires_at)
+            let (key, token) = auth::create_key(&db, &name, &projects, &scopes, expires_at, None)
                 .await
                 .map_err(|err| {
-                if auth::is_unique_violation(&err) {
-                    anyhow::anyhow!("a live key is already named {name}")
-                } else {
-                    err.into()
-                }
-            })?;
+                    if auth::is_unique_violation(&err) {
+                        anyhow::anyhow!("a live key is already named {name}")
+                    } else {
+                        err.into()
+                    }
+                })?;
             eprintln!("Created key {} ({}). The token is shown only now:", key.name, key.prefix);
             println!("{token}");
         }
         KeyCommand::Ls => {
             let keys: Vec<auth::Key> = sqlx::query_as(
-                "SELECT id, name, prefix, projects, scopes, created_at, expires_at, revoked_at, \
-                 last_used_at FROM api_keys ORDER BY created_at",
+                "SELECT id, name, prefix, projects, scopes, parent_id, created_at, expires_at, \
+                 revoked_at, last_used_at FROM api_keys ORDER BY created_at",
             )
             .fetch_all(&db)
             .await?;
@@ -122,7 +123,7 @@ async fn key(config: &Config, command: KeyCommand) -> anyhow::Result<()> {
             .fetch_optional(&db)
             .await?;
             match revoked {
-                Some(name) => println!("Revoked {name} ({prefix})."),
+                Some(name) => println!("Revoked {name} ({prefix}) and the keys it created."),
                 None => bail!("no live key has the prefix {prefix}"),
             }
         }

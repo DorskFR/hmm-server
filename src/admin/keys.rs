@@ -21,8 +21,8 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     caller.require(auth::ADMIN)?;
     let keys: Vec<Key> = sqlx::query_as(
-        "SELECT id, name, prefix, projects, scopes, created_at, expires_at, revoked_at, \
-         last_used_at FROM api_keys WHERE ($1::text[] IS NULL OR projects <@ $1) \
+        "SELECT id, name, prefix, projects, scopes, parent_id, created_at, expires_at, \
+         revoked_at, last_used_at FROM api_keys WHERE ($1::text[] IS NULL OR projects <@ $1) \
          ORDER BY created_at DESC, id",
     )
     .bind(caller.visible())
@@ -47,6 +47,10 @@ pub async fn create(
     caller.require(auth::ADMIN)?;
     let new: NewKey = body(&bytes)?;
     let mut problems = auth::validate_key(&new.name, &new.projects, &new.scopes);
+    let name = caller.key_name(&new.name);
+    if problems.is_empty() && name.len() > 100 {
+        problems.push(format!("name must be at most 100 characters, with its prefix: {name}"));
+    }
     if new.expires_at.is_some_and(|at| at <= Utc::now()) {
         problems.push("expires_at must be in the future".to_owned());
     }
@@ -72,16 +76,22 @@ pub async fn create(
             ));
         }
     }
-    let (key, token) =
-        auth::create_key(&state.db, &new.name, &new.projects, &new.scopes, new.expires_at)
-            .await
-            .map_err(|err| {
-                if auth::is_unique_violation(&err) {
-                    ApiError::new(StatusCode::CONFLICT, "a live key already has this name")
-                } else {
-                    err.into()
-                }
-            })?;
+    let (key, token) = auth::create_key(
+        &state.db,
+        &name,
+        &new.projects,
+        &new.scopes,
+        new.expires_at,
+        caller.key_id,
+    )
+    .await
+    .map_err(|err| match err {
+        err if auth::is_unique_violation(&err) => {
+            ApiError::new(StatusCode::CONFLICT, "a live key already has this name")
+        }
+        sqlx::Error::RowNotFound => ApiError::unauthorized(),
+        err => err.into(),
+    })?;
     tracing::info!(actor = %caller.actor, key = %key.name, prefix = %key.prefix, "key created");
     let mut created = serde_json::to_value(&key).expect("a key serialises");
     created["token"] = json!(token);

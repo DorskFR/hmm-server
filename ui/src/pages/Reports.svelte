@@ -24,6 +24,7 @@
 	import StatusBadge from '../lib/components/StatusBadge.svelte';
 	import {
 		errorText,
+		HAS_TICKET,
 		KINDS,
 		OPEN_STATUSES,
 		pagePath,
@@ -37,6 +38,7 @@
 	import { projects } from '../lib/session.svelte.ts';
 
 	const PAGE_SIZE = 30;
+	const TICKETED = 'ticketed';
 
 	const filter = $derived({
 		project: router.query.get('project'),
@@ -50,8 +52,13 @@
 
 	const list = new Paged<ReportSummary>(async (cursor) => {
 		const { status, ...rest } = filter;
+		const ticketed = status === TICKETED;
 		const page = await api.reports(
-			{ ...rest, status: status === 'all' ? null : status },
+			{
+				...rest,
+				status: status === 'all' ? null : ticketed ? 'open' : status,
+				has_ticket: ticketed ? 'true' : null,
+			},
 			cursor,
 			PAGE_SIZE,
 		);
@@ -77,16 +84,21 @@
 		timer = setTimeout(() => router.setQuery({ q: value.trim() }), 250);
 	}
 
+	const scope = $derived(
+		(projects.data ?? []).filter((p) => !filter.project || p.project === filter.project),
+	);
 	const counts = $derived.by(() => {
-		const scope = (projects.data ?? []).filter(
-			(p) => !filter.project || p.project === filter.project,
-		);
 		const of = (statuses: Status[]) =>
 			scope.reduce((n, p) => n + statuses.reduce((m, s) => m + (p.counts[s] ?? 0), 0), 0);
 		return projects.data ? of : undefined;
 	});
 	const chips = $derived([
 		{ id: 'open', label: 'Open', count: counts?.(OPEN_STATUSES) },
+		{
+			id: TICKETED,
+			label: HAS_TICKET,
+			count: projects.data && scope.reduce((n, p) => n + p.open_with_ticket, 0),
+		},
 		...STATUSES.map((s) => ({ id: s.id, label: s.label, count: counts?.([s.id]) })),
 		{ id: 'all', label: 'All', count: counts?.(STATUSES.map((s) => s.id)) },
 	]);
@@ -147,7 +159,7 @@
 	</span>
 {/snippet}
 {#snippet colStatus(r: ReportSummary)}
-	<StatusBadge status={r.status} />
+	<StatusBadge status={r.status} ticket={r.ticket} />
 {/snippet}
 {#snippet colKind(r: ReportSummary)}
 	<Text size="sm" tone={r.kind === 'error' ? 'danger' : r.kind === 'alert' ? 'warn' : 'default'}>

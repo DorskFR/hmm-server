@@ -12,6 +12,8 @@ export const STATUSES: { id: Status; label: string; tone: BadgeTone }[] = [
 
 export const OPEN_STATUSES: Status[] = ['new', 'triaged', 'in_progress'];
 
+export const HAS_TICKET = 'Has a ticket';
+
 export const statusLabel = (status: string) =>
 	STATUSES.find((s) => s.id === status)?.label ?? sentence(status);
 
@@ -34,7 +36,7 @@ export const SCOPES = [
 	{
 		id: 'admin',
 		label: 'Admin',
-		help: 'Manage keys and webhooks, read the access log.',
+		help: 'Delete reports, manage keys and webhooks, read the access log.',
 	},
 ];
 
@@ -44,6 +46,11 @@ export const WEBHOOK_EVENTS = [
 		id: 'report.status_changed',
 		label: 'Status changed',
 		help: 'A report moved to another status.',
+	},
+	{
+		id: 'storage.warning',
+		label: 'Storage half used',
+		help: 'The project, or all projects together, passed half of the storage budget.',
 	},
 ];
 

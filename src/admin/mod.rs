@@ -30,7 +30,10 @@ pub fn router(state: Arc<AppState>, trust_client_cert: bool) -> Router {
         .route("/v1/admin/me", get(me))
         .route("/v1/admin/projects", get(reports::projects))
         .route("/v1/admin/reports", get(reports::list))
-        .route("/v1/admin/reports/{project}/{id}", get(reports::show).patch(reports::update))
+        .route(
+            "/v1/admin/reports/{project}/{id}",
+            get(reports::show).patch(reports::update).delete(reports::remove),
+        )
         .route(
             "/v1/admin/reports/{project}/{id}/attachments/{attachment}",
             get(reports::attachment),

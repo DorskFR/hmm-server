@@ -1,8 +1,14 @@
 <script lang="ts">
 	import { Badge } from '@dorsk/tsumikit';
-	import { statusLabel, statusTone } from '../labels.ts';
+	import { HAS_TICKET, statusLabel, statusTone } from '../labels.ts';
 
-	let { status, size = 'sm' }: { status: string; size?: 'xs' | 'sm' | 'md' } = $props();
+	let {
+		status,
+		ticket = null,
+		size = 'sm',
+	}: { status: string; ticket?: string | null; size?: 'xs' | 'sm' | 'md' } = $props();
 </script>
 
-<Badge tone={statusTone(status)} dot {size}>{statusLabel(status)}</Badge>
+<Badge tone={statusTone(status)} dot {size}>
+	{status === 'triaged' && ticket ? HAS_TICKET : statusLabel(status)}
+</Badge>
