@@ -649,7 +649,7 @@ async fn reports_uploading_during_sweeps_never_lose_an_image() {
             .fetch_all(&app.db)
             .await
             .unwrap();
-    assert!(!named.is_empty());
+    assert_ne!(named.len(), 0);
     for key in named {
         assert!(has(&app, &key).await, "{key} is named by a report and gone");
     }

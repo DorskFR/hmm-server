@@ -706,9 +706,9 @@ async fn attaching_a_ticket_takes_a_report_out_of_new_and_never_resolves_it() {
     assert_eq!(report["status"], json!("triaged"), "a report with a new ticket is not new");
 
     let list = |query: &'static str| {
-        let path = format!("/v1/admin/reports?project={project}&{query}");
+        let url = format!("/v1/admin/reports?project={project}&{query}");
         let (app, token) = (&app, &token);
-        async move { call(app, Method::GET, &path, token, None).await }
+        async move { call(app, Method::GET, &url, token, None).await }
     };
     assert_eq!(ids(&list("status=open&has_ticket=true").await.1), ["r5", "r2"]);
     assert_eq!(ids(&list("has_ticket=true").await.1), ["r5", "r3", "r2"]);
@@ -1536,11 +1536,11 @@ async fn a_key_made_while_its_parent_is_revoked_does_not_survive() {
 #[tokio::test]
 async fn a_taken_key_name_tells_a_project_admin_nothing_about_other_projects() {
     let Some(app) = app().await else { return };
-    let mine = unique("names");
-    let admin = key(&app, "names-admin", &[&mine], &["admin"]).await;
+    let project = unique("names");
+    let admin = key(&app, "names-admin", &[&project], &["admin"]).await;
     key(&app, "names-secret", &[&unique("names-other")], READ).await;
     let mint = |name: String| {
-        let body = json!({ "name": name, "projects": [mine], "scopes": ["admin"],
+        let body = json!({ "name": name, "projects": [project], "scopes": ["admin"],
             "expires_at": chrono::Utc::now() + chrono::Duration::days(1) });
         let (app, admin) = (&app, &admin);
         async move { call(app, Method::POST, "/v1/admin/keys", admin, Some(body)).await }
