@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Context;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 
@@ -47,6 +47,14 @@ pub enum KeyCommand {
     },
 }
 
+/// What the daily sweep does with images that no report names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Sweep {
+    /// Log them and delete nothing.
+    Report,
+    Delete,
+}
+
 #[derive(Debug, Args)]
 pub struct Config {
     #[arg(long, env = "HMM_BIND", default_value = "0.0.0.0:8080", global = true)]
@@ -79,6 +87,9 @@ pub struct Config {
     /// Comma-separated webhook hosts that may use http and resolve to private addresses.
     #[arg(long, env = "HMM_WEBHOOK_ALLOW_HOSTS", value_delimiter = ',', global = true)]
     pub webhook_allow_hosts: Vec<String>,
+    /// What the daily sweep does with images older than a day that no report names.
+    #[arg(long, env = "HMM_SWEEP", value_enum, default_value_t = Sweep::Report, global = true)]
+    pub sweep: Sweep,
 }
 
 impl Config {
@@ -122,6 +133,9 @@ mod tests {
         );
         assert_eq!(cli.config.ui_dir, PathBuf::from("/usr/share/hmm-server/ui"));
         assert_eq!(cli.config.max_body_bytes, 8 * 1024 * 1024);
+        assert_eq!(cli.config.sweep, Sweep::Report, "deleting is opt-in");
+        let cli = Cli::try_parse_from(["hmm-server", "--sweep", "delete"]).unwrap();
+        assert_eq!(cli.config.sweep, Sweep::Delete);
 
         let cli =
             Cli::try_parse_from(["hmm-server", "serve", "--webhook-allow-hosts", "a.svc,b.svc"])

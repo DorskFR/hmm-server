@@ -158,6 +158,12 @@ pub async fn list(
     let params = params(query.as_deref());
     let limit = limit(&params)?;
     let statuses = statuses(&params)?;
+    let has_ticket = match param(&params, "has_ticket") {
+        None => None,
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => return Err(ApiError::bad_request("has_ticket must be true or false")),
+    };
     let since = param(&params, "since")
         .map(|text| {
             DateTime::parse_from_rfc3339(text)
@@ -176,6 +182,12 @@ pub async fn list(
     }
     if !statuses.is_empty() {
         sql.push(" AND r.status = ANY(").push_bind(statuses).push(")");
+    }
+    if let Some(has_ticket) = has_ticket {
+        sql.push(" AND (r.ticket IS NOT NULL) = ").push_bind(has_ticket);
+    }
+    if let Some(ticket) = param(&params, "ticket") {
+        sql.push(" AND r.ticket = ").push_bind(ticket);
     }
     if let Some(kind) = param(&params, "kind") {
         sql.push(" AND r.kind = ").push_bind(kind);
@@ -215,8 +227,8 @@ pub async fn projects(
     Extension(caller): Extension<Caller>,
 ) -> Result<Json<Value>, ApiError> {
     caller.require(auth::READ)?;
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT project, status, count(*) FROM reports \
+    let rows: Vec<(String, String, i64, i64)> = sqlx::query_as(
+        "SELECT project, status, count(*), count(ticket) FROM reports \
          WHERE ($1::text[] IS NULL OR project = ANY($1)) GROUP BY project, status",
     )
     .bind(caller.visible())
@@ -224,17 +236,24 @@ pub async fn projects(
     .await?;
     let empty = || STATUSES.iter().map(|&status| (status.to_owned(), 0)).collect();
     let mut counts: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+    let mut open_with_ticket: BTreeMap<String, i64> = BTreeMap::new();
     for project in state.policy.projects.iter().flat_map(|projects| projects.keys()) {
         if caller.sees(project) {
             counts.insert(project.clone(), empty());
         }
     }
-    for (project, status, count) in rows {
+    for (project, status, count, with_ticket) in rows {
+        if OPEN.contains(&status.as_str()) {
+            *open_with_ticket.entry(project.clone()).or_default() += with_ticket;
+        }
         counts.entry(project).or_insert_with(empty).insert(status, count);
     }
     let projects: Vec<Value> = counts
         .into_iter()
-        .map(|(project, counts)| json!({ "project": project, "counts": counts }))
+        .map(|(project, counts)| {
+            let open_with_ticket = open_with_ticket.get(&project).copied().unwrap_or(0);
+            json!({ "project": project, "counts": counts, "open_with_ticket": open_with_ticket })
+        })
         .collect();
     Ok(Json(json!({ "projects": projects })))
 }
@@ -273,6 +292,66 @@ pub async fn attachment(
         (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
     ];
     Ok((headers, Body::from_stream(object.into_stream())).into_response())
+}
+
+/// Removes the images before the rows are gone for good: when the store fails, the report stays and
+/// the same request can be made again.
+async fn erase(state: &AppState, project: &str, id: &str) -> Result<usize, ApiError> {
+    let mut tx = state.db.begin().await?;
+    // Deliveries before the report, in the order the webhook worker takes them.
+    sqlx::query(
+        "SELECT 1 FROM webhook_deliveries WHERE project = $1 AND report_id = $2 FOR UPDATE",
+    )
+    .bind(project)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("SELECT 1 FROM reports WHERE project = $1 AND id = $2 FOR UPDATE")
+        .bind(project)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM attachments WHERE project = $1 AND report_id = $2",
+    )
+    .bind(project)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM reports WHERE project = $1 AND id = $2")
+        .bind(project)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    for key in &keys {
+        match state.blobs.delete(&object_store::path::Path::from(key.as_str())).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    tx.commit().await?;
+    Ok(keys.len())
+}
+
+pub async fn remove(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path((project, id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    caller.require(auth::ADMIN)?;
+    visible(&caller, &project)?;
+    // A caller that disconnects drops this handler; what was begun still ends.
+    let work = tokio::spawn(async move {
+        let images = erase(&state, &project, &id).await?;
+        tracing::info!(actor = %caller.actor, %project, %id, images, "report deleted");
+        Ok::<_, ApiError>(())
+    });
+    work.await.map_err(|err| {
+        tracing::error!(error = ?err, "deleting a report");
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+    })??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// A field that is absent (`None`), cleared (`Some(None)`) or set.
@@ -323,10 +402,10 @@ pub async fn update(
     .await?;
     let (old_status, old_assignee, old_ticket) = current.ok_or_else(ApiError::not_found)?;
     let attaching = matches!(&ticket, Some(Some(new)) if old_ticket.as_ref() != Some(new));
-    let status = match status {
-        Some(status) if attaching && OPEN.contains(&status.as_str()) => Some("resolved".to_owned()),
-        None if attaching && OPEN.contains(&old_status.as_str()) => Some("resolved".to_owned()),
-        status => status,
+    let status = if attaching && status.as_deref().unwrap_or(&old_status) == "new" {
+        Some("triaged".to_owned())
+    } else {
+        status
     };
     let mut queued = 0;
     if let Some(status) = status.filter(|status| *status != old_status) {

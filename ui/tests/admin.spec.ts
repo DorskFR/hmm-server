@@ -23,6 +23,12 @@ test('reports: lists open reports and filters by status, project, kind and searc
 	await expect(page).toHaveURL(/status=new/);
 	await expect(rows(page)).toHaveCount(4);
 
+	await page.getByRole('link', { name: /^Has a ticket/ }).click();
+	await expect(page).toHaveURL(/status=ticketed/);
+	await expect(rows(page)).toHaveCount(3);
+	await expect(page.getByRole('link', { name: /^Has a ticket/ })).toContainText('3');
+	await expect(rows(page).filter({ hasText: 'TSU-190' })).toContainText('Has a ticket');
+
 	await page.getByRole('link', { name: /^All/ }).click();
 	await expect(rows(page)).toHaveCount(30);
 	await page.getByRole('button', { name: 'Load more reports' }).click();
@@ -64,21 +70,23 @@ test('report: change status, add a note, release the claim; the timeline follows
 	await expect(timeline.getByRole('listitem')).toHaveCount(3);
 	await expect(timeline).toContainText('Report received with 2 screenshots');
 
-	await page.getByLabel('Status', { exact: true }).selectOption('triaged');
-	await expect(timeline.getByRole('listitem')).toHaveCount(4);
-	await expect(timeline).toContainText('You changed the status from new to triaged');
-	await expect(page.getByLabel('Status', { exact: true })).toHaveValue('triaged');
-
-	await page.getByRole('textbox', { name: 'Note' }).fill('Reproduced on a phone, handing over.');
-	await page.getByRole('button', { name: 'Add note' }).click();
-	await expect(timeline.getByRole('listitem')).toHaveCount(5);
-	await expect(timeline).toContainText('Reproduced on a phone, handing over.');
-	await expect(page.getByRole('textbox', { name: 'Note' })).toHaveValue('');
-
 	await page.getByRole('textbox', { name: 'Ticket' }).fill('CCT-900');
 	await page.getByRole('textbox', { name: 'Ticket' }).press('Enter');
 	await expect(timeline).toContainText('You linked ticket CCT-900');
+	await expect(timeline).toContainText('You changed the status from new to triaged');
+	await expect(timeline.getByRole('listitem')).toHaveCount(5);
+	await expect(page.getByLabel('Status', { exact: true })).toHaveValue('triaged');
+	await expect(page.getByText('Has a ticket')).toBeVisible();
+
+	await page.getByRole('textbox', { name: 'Note' }).fill('Reproduced on a phone, handing over.');
+	await page.getByRole('button', { name: 'Add note' }).click();
+	await expect(timeline.getByRole('listitem')).toHaveCount(6);
+	await expect(timeline).toContainText('Reproduced on a phone, handing over.');
+	await expect(page.getByRole('textbox', { name: 'Note' })).toHaveValue('');
+
+	await page.getByLabel('Status', { exact: true }).selectOption('resolved');
 	await expect(timeline).toContainText('You changed the status from triaged to resolved');
+	await expect(page.getByText('Has a ticket')).toHaveCount(0);
 	await expect(page.getByLabel('Status', { exact: true })).toHaveValue('resolved');
 
 	await page.getByRole('button', { name: 'Release claim' }).click();
@@ -94,6 +102,21 @@ test('report: change status, add a note, release the claim; the timeline follows
 	await page.reload();
 	await expect(page.getByLabel('Status', { exact: true })).toHaveValue('resolved');
 	await expect(page.getByRole('list', { name: 'Activity' }).getByRole('listitem')).toHaveCount(8);
+});
+
+test('report: deleting asks first and removes it from the list', async ({ page }) => {
+	await page.goto('/reports/cctui/r_8f2a91');
+	await page.getByRole('button', { name: 'Delete report' }).click();
+	await expect(page.getByRole('dialog')).toContainText('Delete this report?');
+	await page.getByRole('button', { name: 'Cancel' }).click();
+	await expect(page.getByRole('list', { name: 'Activity' })).toBeVisible();
+
+	await page.getByRole('button', { name: 'Delete report' }).click();
+	await page.getByRole('button', { name: 'Delete for good' }).click();
+	await expect(page).toHaveURL(/\/reports\?project=cctui$/);
+	await expect(page.getByText('Report deleted')).toBeVisible();
+	await page.goto('/reports/cctui/r_8f2a91');
+	await expect(page.getByText('There is nothing at this address')).toBeVisible();
 });
 
 test('report: a page url that is not http or https is shown as text, never as a link', async ({

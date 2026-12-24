@@ -336,6 +336,10 @@ export function createState(now = Date.now()): MockState {
 			step('admin:macbook', 'note', { note: 'Works as intended, nothing to change here.' });
 			step('admin:macbook', 'status', { from: 'triaged', to: 'dismissed' });
 		}
+		if (status === 'triaged' && i === 2) {
+			ticket = 'TSU-190';
+			step('admin:macbook', 'ticket', { from: null, to: ticket });
+		}
 		if (i === 0) claim = { by: 'key:cctui-agent', until: iso(now + 28 * MIN) };
 		if (i === 0) {
 			events.push({
@@ -410,6 +414,7 @@ export function createState(now = Date.now()): MockState {
 		).join(''),
 		projects,
 		scopes,
+		parent_id: null,
 		created_at: iso(now - created),
 		expires_at: null,
 		revoked_at: null,

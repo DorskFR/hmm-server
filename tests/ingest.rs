@@ -8,8 +8,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use futures_util::TryStreamExt;
+use hmm_server::config::Sweep;
 use hmm_server::policy::Policy;
-use hmm_server::{AppState, MIGRATOR, build_router};
+use hmm_server::sweep::{self, Swept, sweep};
+use hmm_server::{AppState, build_router, migrate};
 use http_body_util::BodyExt;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
@@ -23,6 +25,7 @@ use tower::ServiceExt;
 
 struct App {
     router: Router,
+    state: Arc<AppState>,
     db: PgPool,
     blobs: Arc<dyn ObjectStore>,
 }
@@ -37,11 +40,12 @@ async fn app_on(policy: Option<&str>, store: Arc<dyn ObjectStore>) -> Option<App
         return None;
     };
     let db = PgPoolOptions::new().max_connections(2).connect(&url).await.unwrap();
-    MIGRATOR.run(&db).await.unwrap();
+    migrate(&db).await.unwrap();
     let mut state = AppState::new(db.clone(), store.clone(), Policy::parse(policy).unwrap());
     state.upload_timeout = Duration::from_secs(3);
     let state = Arc::new(state);
-    Some(App { router: build_router(state, 32 * 1024 * 1024), db, blobs: store })
+    let router = build_router(state.clone(), 32 * 1024 * 1024);
+    Some(App { router, state, db, blobs: store })
 }
 
 fn report(project: &str) -> Value {
@@ -399,5 +403,254 @@ async fn the_same_report_sent_twice_at_once_keeps_one_set_of_images() {
     assert_eq!(objects(&app).await, keys.len());
     for key in keys {
         app.blobs.head(&Path::from(key)).await.unwrap();
+    }
+}
+
+async fn counted(app: &App, project: &str) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE((SELECT bytes FROM storage_usage WHERE project = $1), 0)")
+        .bind(project)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+}
+
+fn numbered(project: &str, n: usize) -> Value {
+    let mut report = report(project);
+    report["id"] = json!(format!("{project}-{}-{n}", std::process::id()));
+    report
+}
+
+#[tokio::test]
+async fn reports_sent_at_once_cannot_pass_the_budget_together() {
+    let Some(probe) = app(None).await else { return };
+    let project = &format!("together-{}", std::process::id());
+    assert_eq!(send(&probe, &numbered(project, 0)).await.0, StatusCode::ACCEPTED);
+    let one = counted(&probe, project).await;
+
+    let policy =
+        json!({ "projects": { project.as_str(): { "storage_budget_bytes": 2 * one + one / 2 } } });
+    let Some(app) = app_on(Some(&policy.to_string()), slow_store(Duration::from_millis(100))).await
+    else {
+        return;
+    };
+    let reports: Vec<Value> = (1..6).map(|n| numbered(project, n)).collect();
+    let sent = futures_util::future::join_all(reports.iter().map(|r| send(&app, r))).await;
+    let count = |wanted| sent.iter().filter(|(status, _)| *status == wanted).count();
+    assert_eq!(
+        (count(StatusCode::ACCEPTED), count(StatusCode::INSUFFICIENT_STORAGE)),
+        (1, 4),
+        "{sent:?}"
+    );
+    assert_eq!(objects(&app).await, 2, "the refused ones left no image");
+    let kept = counted(&app, project).await;
+    assert!(kept > one && kept <= 2 * one + one / 2, "{kept}");
+}
+
+#[tokio::test]
+async fn an_address_has_a_daily_allowance_per_project() {
+    let Some(probe) = app(None).await else { return };
+    let probed = &format!("allowance-probe-{}", std::process::id());
+    assert_eq!(send(&probe, &report(probed)).await.0, StatusCode::ACCEPTED);
+    let one = counted(&probe, probed).await;
+    let policy = json!({ "daily_bytes_per_address": one + one / 2 }).to_string();
+    let Some(app) = app(Some(&policy)).await else { return };
+    let from = |address: &'static str, report: Value| {
+        let app = &app;
+        async move {
+            let request = Request::post("/v1/reports")
+                .header("content-type", "application/json")
+                .header("origin", "https://shop.example")
+                .header("x-hmm-key", report["project"].as_str().unwrap())
+                .header("x-forwarded-for", format!("198.51.100.1, {address}"))
+                .body(Body::from(report.to_string()))
+                .unwrap();
+            app.router.clone().oneshot(request).await.unwrap()
+        }
+    };
+    let first = numbered("allowance", 1);
+    assert_eq!(from("203.0.113.4", first.clone()).await.status(), StatusCode::ACCEPTED);
+    assert_eq!(from("203.0.113.4", first).await.status(), StatusCode::OK, "a retry costs nothing");
+    let refused = from("203.0.113.4", numbered("allowance", 2)).await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = refused.headers()["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((86_000..=86_400).contains(&wait), "{wait}");
+    assert_eq!(refused.headers()["access-control-expose-headers"], "retry-after");
+    let other = from("203.0.113.5", numbered("allowance", 2)).await;
+    assert_eq!(other.status(), StatusCode::ACCEPTED);
+    let elsewhere = from("203.0.113.4", numbered("allowance-other", 1)).await;
+    assert_eq!(elsewhere.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn a_report_that_is_not_kept_does_not_use_the_allowance() {
+    let dir = std::env::temp_dir().join(format!("hmm-server-allowance-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("allowance-failed"), "in the way").unwrap();
+    let store = Arc::new(LocalFileSystem::new_with_prefix(&dir).unwrap());
+    let policy = r#"{"daily_bytes_per_address":4000}"#;
+    let Some(app) = app_on(Some(policy), store).await else {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    };
+    let report = report("allowance-failed");
+    for _ in 0..5 {
+        assert_eq!(send(&app, &report).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    std::fs::remove_file(dir.join("allowance-failed")).unwrap();
+    assert_eq!(send(&app, &report).await.0, StatusCode::ACCEPTED);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn passing_half_a_budget_queues_one_warning() {
+    let Some(probe) = app(None).await else { return };
+    let project = &format!("half-full-{}", std::process::id());
+    let other = &format!("{project}-other");
+    assert_eq!(send(&probe, &numbered(project, 0)).await.0, StatusCode::ACCEPTED);
+    let one = counted(&probe, project).await;
+    for (name, of) in [("mine", project), ("theirs", other)] {
+        sqlx::query(
+            "INSERT INTO webhooks (name, project, url, events, secret) \
+             VALUES ($1, $2, 'https://192.0.2.1/', '{storage.warning}', 's')",
+        )
+        .bind(name)
+        .bind(of)
+        .execute(&probe.db)
+        .await
+        .unwrap();
+    }
+    let policy = json!({ "projects": { project.as_str(): { "storage_budget_bytes": 5 * one } } });
+    let Some(app) = app(Some(&policy.to_string())).await else { return };
+    let mut queued = Vec::new();
+    for n in 1..4 {
+        assert_eq!(send(&app, &numbered(project, n)).await.0, StatusCode::ACCEPTED);
+        let payloads: Vec<sqlx::types::Json<Value>> = sqlx::query_scalar(
+            "SELECT payload FROM webhook_deliveries WHERE project = ANY($1) \
+             AND event = 'storage.warning'",
+        )
+        .bind(vec![project.clone(), other.clone()])
+        .fetch_all(&app.db)
+        .await
+        .unwrap();
+        queued.push(payloads);
+    }
+    assert_eq!(queued.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 1]);
+    let payload = &queued[1][0];
+    assert_eq!(payload["project"], json!(project));
+    assert_eq!(payload["storage"]["scope"], "project");
+    assert_eq!(payload["storage"]["budget_bytes"], json!(5 * one));
+    assert!(payload["storage"]["used_bytes"].as_i64().unwrap() * 2 >= 5 * one);
+}
+
+async fn put(app: &App, key: &str) {
+    app.blobs.put(&Path::from(key), b"png".to_vec().into()).await.unwrap();
+}
+
+async fn has(app: &App, key: &str) -> bool {
+    app.blobs.head(&Path::from(key)).await.is_ok()
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_only_old_images_that_no_report_names() {
+    let Some(app) = app(None).await else { return };
+    let report = report("swept");
+    assert_eq!(send(&app, &report).await.0, StatusCode::ACCEPTED);
+    let orphan = format!("swept/gone-{}/a1-Ab12Cd34.png", std::process::id());
+    put(&app, &orphan).await;
+    put(&app, "swept/notes.txt").await;
+    put(&app, "backup/2026/dump.sql").await;
+    let nothing = Swept::default();
+
+    let fresh = sweep(&app.state, Sweep::Delete, sweep::MIN_AGE).await.unwrap();
+    assert_eq!(fresh, nothing, "younger than a day");
+    let found = Swept { orphans: 1, bytes: 3, deleted: 0 };
+    assert_eq!(sweep(&app.state, Sweep::Report, Duration::ZERO).await.unwrap(), found);
+    assert!(has(&app, &orphan).await, "report only");
+    let done = Swept { deleted: 1, ..found };
+    assert_eq!(sweep(&app.state, Sweep::Delete, Duration::ZERO).await.unwrap(), done);
+    assert!(!has(&app, &orphan).await);
+    assert!(has(&app, "swept/notes.txt").await && has(&app, "backup/2026/dump.sql").await);
+    assert_eq!(objects(&app).await, 4);
+    assert_eq!(sweep(&app.state, Sweep::Delete, Duration::ZERO).await.unwrap(), nothing);
+}
+
+async fn name_object(
+    tx: &mut sqlx::PgConnection,
+    project: &str,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO reports (project, id, kind, comment, client_name, client_version, \
+         created_at, envelope) VALUES ($1, $2, 'feedback', '', 'c', '1', now(), '{}')",
+    )
+    .bind(project)
+    .bind(key)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO attachments (project, report_id, id, mime, width, height, bytes, object_key) \
+         VALUES ($1, $2, 'a1', 'image/png', 1, 1, 3, $2)",
+    )
+    .bind(project)
+    .bind(key)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_sweep_waits_for_a_report_being_committed() {
+    let Some(app) = app(None).await else { return };
+    assert_eq!(send(&app, &report("late")).await.0, StatusCode::ACCEPTED);
+    let key = format!("late/r-{}/a1-Ab12Cd34.png", std::process::id());
+    put(&app, &key).await;
+    let mut tx = app.db.begin().await.unwrap();
+    name_object(&mut tx, "late", &key).await.unwrap();
+    let state = app.state.clone();
+    let sweeping =
+        tokio::spawn(async move { sweep(&state, Sweep::Delete, Duration::ZERO).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tx.commit().await.unwrap();
+    assert_eq!(sweeping.await.unwrap(), Swept::default());
+    assert!(has(&app, &key).await);
+}
+
+#[tokio::test]
+async fn a_report_cannot_name_an_image_that_was_swept() {
+    let Some(app) = app(None).await else { return };
+    assert_eq!(send(&app, &report("too-late")).await.0, StatusCode::ACCEPTED);
+    let key = format!("too-late/r-{}/a1-Ab12Cd34.png", std::process::id());
+    put(&app, &key).await;
+    assert_eq!(sweep(&app.state, Sweep::Delete, Duration::ZERO).await.unwrap().deleted, 1);
+    let mut tx = app.db.begin().await.unwrap();
+    let refused = name_object(&mut tx, "too-late", &key).await.unwrap_err();
+    assert!(refused.to_string().contains("was swept"), "{refused}");
+}
+
+#[tokio::test]
+async fn reports_uploading_during_sweeps_never_lose_an_image() {
+    let Some(app) = app_on(None, slow_store(Duration::from_millis(40))).await else { return };
+    assert_eq!(send(&app, &numbered("sweeping", 0)).await.0, StatusCode::ACCEPTED);
+    let state = app.state.clone();
+    let sweeps = tokio::spawn(async move {
+        loop {
+            sweep(&state, Sweep::Delete, Duration::ZERO).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+    let reports: Vec<Value> = (1..30).map(|n| numbered("sweeping", n)).collect();
+    for some in reports.chunks(5) {
+        futures_util::future::join_all(some.iter().map(|r| send(&app, r))).await;
+    }
+    sweeps.abort();
+    let _ = sweeps.await;
+    let named: Vec<String> =
+        sqlx::query_scalar("SELECT object_key FROM attachments WHERE project = 'sweeping'")
+            .fetch_all(&app.db)
+            .await
+            .unwrap();
+    assert!(!named.is_empty());
+    for key in named {
+        assert!(has(&app, &key).await, "{key} is named by a report and gone");
     }
 }

@@ -8,6 +8,7 @@
 		Card,
 		Cluster,
 		CodeBlock,
+		ConfirmModal,
 		CopyButton,
 		Disclosure,
 		Field,
@@ -41,6 +42,7 @@
 		webHref,
 	} from '../lib/labels.ts';
 	import { Resource } from '../lib/query.svelte.ts';
+	import { router } from '../lib/router.svelte.ts';
 	import { projects } from '../lib/session.svelte.ts';
 
 	let { project, id }: { project: string; id: string } = $props();
@@ -56,6 +58,7 @@
 	let ticket = $state('');
 	let note = $state('');
 	let zoomed = $state<number | null>(null);
+	let deleting = $state(false);
 
 	$effect(() => {
 		assignee = r?.assignee ?? '';
@@ -121,6 +124,14 @@
 			note = '';
 			report.set({ ...r, events: [...r.events, event] });
 		}
+	}
+
+	async function remove() {
+		await api.deleteReport(project, id);
+		deleting = false;
+		toasts.ok('Report deleted');
+		projects.load();
+		router.navigate(`/reports?project=${encodeURIComponent(project)}`);
 	}
 
 	const details = $derived.by<KeyValueRow[]>(() => {
@@ -197,7 +208,7 @@
 			<Heading level={2} size="lg">
 				{sentence(r.kind)}{#if r.category}<Text tone="muted" size="lg">{' · '}{r.category}</Text>{/if}
 			</Heading>
-			<StatusBadge status={r.status} size="md" />
+			<StatusBadge status={r.status} ticket={r.ticket} size="md" />
 			{#if r.kind !== 'feedback'}<Badge tone={kindTone(r.kind)} size="md">{sentence(r.kind)}</Badge>{/if}
 			<Text tone="muted" size="sm">
 				received <Timestamp value={r.received_at} mode="relative" tone="muted" size="sm" />
@@ -314,7 +325,7 @@
 							{/if}
 						</div>
 					</Field>
-					<Field label="Ticket" hint="Linking a ticket resolves the report.">
+					<Field label="Ticket" hint="A new report becomes triaged. Set it to resolved once the ticket is done.">
 						<div class="inline-edit">
 							<Input
 								bind:value={ticket}
@@ -349,10 +360,23 @@
 				<Card title="Details">
 					<KeyValue rows={details} columns={1} />
 				</Card>
+				<Button variant="danger" size="sm" onclick={() => (deleting = true)}>Delete report</Button>
 			</Stack>
 		</div>
 	{/if}
 </Stack>
+
+{#if deleting && r}
+	<ConfirmModal
+		open
+		tone="danger"
+		title="Delete this report?"
+		message="The report, its activity and its screenshots are removed for good. To close it and keep a record, set it to dismissed instead."
+		confirmLabel="Delete for good"
+		onconfirm={remove}
+		oncancel={() => (deleting = false)}
+	/>
+{/if}
 
 {#if zoomedShot && zoomed !== null && r}
 	{@const index = zoomed}

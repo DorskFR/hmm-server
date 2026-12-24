@@ -32,7 +32,7 @@ is 32. Only the SHA-256 of the whole token is stored.
 | `reports:read` | List and show reports and their events. |
 | `attachments:read` | Download screenshots. |
 | `reports:triage` | Change status, assignee, ticket; claim and release; add notes. |
-| `admin` | Keys, webhooks, deliveries, access log. |
+| `admin` | Delete reports; keys, webhooks, deliveries, access log. |
 
 A key lists its projects; `*` means all. A report in a project the key cannot see answers `404`.
 A revoked or expired key answers `401`, a missing scope `403`.
@@ -71,7 +71,8 @@ A report as returned by the list:
 
 ### `GET /v1/admin/reports` (`reports:read`)
 
-Query: `project`, `status` (repeatable or comma-separated, or `open` = `new,triaged,in_progress`), `kind`, `q`
+Query: `project`, `status` (repeatable or comma-separated, or `open` = `new,triaged,in_progress`),
+`has_ticket` (`true` or `false`), `ticket` (exact), `kind`, `q`
 (case-insensitive match on comment, page URL and id), `since` (RFC 3339, exclusive, on
 `received_at`), `limit` (default 50, max 200), `cursor`.
 
@@ -106,11 +107,17 @@ The PNG, `content-type: image/png`, `cache-control: private, max-age=3600`.
 Body: any of `{"status", "assignee", "ticket"}`; `null` (or an empty string) clears assignee or
 ticket, which hold at most 200 characters. Statuses:
 `new`, `triaged`, `in_progress`, `resolved`, `dismissed`. Any status may move to any other.
-Attaching a ticket resolves the report: the tracker owns the follow-up. If the report would be
-left `new`, `triaged` or `in_progress`, it becomes `resolved` in the same change; `dismissed` stays.
-Use `dismissed` for a report that needs no ticket.
+Attaching a ticket to a report that would be left `new` makes it `triaged` in the same change; any
+other status stays. A `triaged` report with a ticket is one whose ticket is still open: the web UI
+shows it as "Has a ticket". Set `resolved` once the work is done, and `dismissed` for a report that
+needs no ticket.
 Answers the report as `GET` does. Each change writes an event; a value equal to the current one
 changes nothing and writes none. An unknown status answers `400`.
+
+### `DELETE /v1/admin/reports/{project}/{id}` (`admin`)
+
+Deletes the report, its events and its screenshots for good. `204`, or `404`. A client that sends
+the same report again stores it again.
 
 ### `POST /v1/admin/reports/{project}/{id}/claim` (`reports:triage`)
 
@@ -146,10 +153,12 @@ Body: `{"note": "…"}` (1 to 4000 characters). `201` with the event.
 
 ### `GET /v1/admin/projects` (`reports:read`)
 
-Projects the caller can see that have reports or are in the policy, with counts by status:
+Projects the caller can see that have reports or are in the policy, with counts by status and the
+number of open reports that have a ticket:
 
 ```json
-{ "projects": [ { "project": "cctui", "counts": { "new": 2, "triaged": 1, "in_progress": 1, "resolved": 0, "dismissed": 1 } } ] }
+{ "projects": [ { "project": "cctui", "counts": { "new": 2, "triaged": 1, "in_progress": 1, "resolved": 0, "dismissed": 1 },
+  "open_with_ticket": 1 } ] }
 ```
 
 ### `GET /v1/admin/me`
@@ -167,7 +176,7 @@ projects are all among its own. Other keys answer `404`.
 
 ```json
 { "keys": [ { "id": "uuid", "name": "cctui-agent", "prefix": "k7Qp2xAb", "projects": ["cctui"],
-  "scopes": ["reports:read"], "created_at": "…", "expires_at": "… or null",
+  "scopes": ["reports:read"], "parent_id": "uuid or null", "created_at": "…", "expires_at": "… or null",
   "revoked_at": null, "last_used_at": "… or null" } ] }
 ```
 
@@ -181,9 +190,14 @@ name (events and claims identify a key by it), `403` when a key asks for project
 its own. A key must also set `expires_at`, no later than its own expiry when it has one; only the
 client certificate and the command line create keys that never expire.
 
+`parent_id` is the key that made the request. A key limited to some projects creates names under its
+own: `nightly` made with `cctui-admin` is called `cctui-admin/nightly`, 100 characters in all. A
+`409` therefore never tells it about keys it cannot see.
+
 ### `DELETE /v1/admin/keys/{id}`
 
-Revokes. `204`, or `404` for an unknown key or one beyond the caller's projects.
+Revokes the key and every key created with it, directly or not. Keys made before the parent was
+recorded have a `null` `parent_id` and are not reached. `204`, or `404` for an unknown key or one beyond the caller's projects.
 
 ## Access log (`admin`)
 
@@ -214,8 +228,8 @@ Newest first, only for the keys the caller sees. Entries older than 90 days are 
 | POST | `/v1/admin/deliveries/{id}/redeliver` | Queues a new attempt of that delivery now. `202` with the delivery. |
 
 A key with `admin` that lists projects sees and manages only the webhooks and deliveries of those
-projects; the others answer `404`. A webhook subscribes to `report.created` and
-`report.status_changed`.
+projects; the others answer `404`. A webhook subscribes to `report.created`,
+`report.status_changed` and `storage.warning`.
 
 A delivery:
 
@@ -226,7 +240,7 @@ A delivery:
   "last_duration_ms": 84, "created_at": "…", "updated_at": "…" }
 ```
 
-Events: `report.created`, `report.status_changed`, `ping`.
+Events: `report.created`, `report.status_changed`, `storage.warning`, `ping`.
 
 ### Delivery
 
@@ -246,7 +260,15 @@ x-hmm-signature: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>
   "report": { "id", "kind", "category", "comment", "page_url", "status", "received_at" } }
 ```
 
-`report.status_changed` adds `"from"` and `"to"`. `ping` has no `report`.
+`report.status_changed` adds `"from"` and `"to"`. `ping` has no `report`, nor does
+`storage.warning`, sent when a report takes a storage budget past half:
+
+```json
+{ "event": "storage.warning", "delivery_id": "…", "at": "…", "project": "cctui",
+  "storage": { "scope": "project", "used_bytes": 536900000, "budget_bytes": 1073741824 } }
+```
+
+`scope` is `total` for the budget all projects share; every webhook that subscribes gets that one.
 
 A `2xx` answer delivers it. Anything else, a timeout (10 s) or a connection error is retried after
 1 min, 5 min, 30 min, 2 h and 12 h, then the delivery is `failed`. Redirects are not followed.

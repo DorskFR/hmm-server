@@ -1,6 +1,6 @@
 export type Status = 'new' | 'triaged' | 'in_progress' | 'resolved' | 'dismissed';
 export type Scope = 'reports:read' | 'attachments:read' | 'reports:triage' | 'admin';
-export type WebhookEvent = 'report.created' | 'report.status_changed' | 'ping';
+export type WebhookEvent = 'report.created' | 'report.status_changed' | 'storage.warning' | 'ping';
 export type DeliveryState = 'pending' | 'delivered' | 'failed';
 
 export interface Claim {
@@ -51,6 +51,7 @@ export interface Report extends Omit<ReportSummary, 'attachments'> {
 export interface ProjectCounts {
 	project: string;
 	counts: Record<Status, number>;
+	open_with_ticket: number;
 }
 
 export interface Me {
@@ -65,6 +66,7 @@ export interface ApiKey {
 	prefix: string;
 	projects: string[];
 	scopes: string[];
+	parent_id: string | null;
 	created_at: string;
 	expires_at: string | null;
 	revoked_at: string | null;
@@ -170,6 +172,7 @@ const reportPath = (project: string, id: string) =>
 export interface ReportFilter {
 	project?: string | null;
 	status?: string | null;
+	has_ticket?: string | null;
 	kind?: string | null;
 	q?: string | null;
 }
@@ -189,6 +192,7 @@ export const api = {
 		id: string,
 		patch: { status?: Status; assignee?: string | null; ticket?: string | null },
 	) => request<Report>('PATCH', reportPath(project, id), patch),
+	deleteReport: (project: string, id: string) => request<void>('DELETE', reportPath(project, id)),
 	releaseClaim: (project: string, id: string) =>
 		request<void>('DELETE', `${reportPath(project, id)}/claim`),
 	addNote: (project: string, id: string, note: string) =>

@@ -15,7 +15,8 @@ docker run -p 8080:8080 -p 127.0.0.1:8081:8081 \
   ghcr.io/dorskfr/hmm-server:0.1.0
 ```
 
-Migrations are applied at start. Point the client at it with `endpoint="https://your-host"`.
+Migrations are applied at start; 0.5.1 can still run on a database a later version has migrated.
+Point the client at it with `endpoint="https://your-host"`.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -31,6 +32,7 @@ Migrations are applied at start. Point the client at it with `endpoint="https://
 | `HMM_WEBHOOK_ALLOW_HOSTS` | none | Comma-separated webhook hosts that may use `http` and resolve to private addresses. |
 | `HMM_MAX_BODY_BYTES` | 8 MiB | Largest request accepted. |
 | `HMM_POLICY` | none | JSON, see [Policy](#policy). |
+| `HMM_SWEEP` | `report` | What the daily [sweep](#sweep) does with images no report names: `report` logs them, `delete` removes them. |
 
 ## HTTP
 
@@ -48,7 +50,7 @@ x-hmm-key: <project key>
 | `200 {"id", "duplicate": true}` | This project already sent a report with this id; nothing was stored again. Clients retry, so this is normal. |
 | `400` | Not JSON, not a valid envelope (`details` lists why), the key does not match `project`, or an attachment is not a PNG. |
 | `401` | No `x-hmm-key`. |
-| `403`, `429`, `507` | Refused by the policy. |
+| `403`, `429`, `507` | Refused by the policy. `429` carries `Retry-After`. |
 | `413` | Larger than `HMM_MAX_BODY_BYTES`. |
 
 Any origin may call it: the CORS preflight is answered for `content-type` and `x-hmm-key`, and no
@@ -76,10 +78,11 @@ projects (`*` for all) and to scopes:
 | `reports:read` | List and show reports and their events. |
 | `attachments:read` | Download screenshots. |
 | `reports:triage` | Change status, assignee, ticket; claim and release; add notes. |
-| `admin` | Keys, webhooks, deliveries, access log. |
+| `admin` | Delete reports; keys, webhooks, deliveries, access log. |
 
 An `admin` key limited to some projects lists, revokes and reads the access log of only the keys
-whose projects are all among its own; a `*` key manages every key.
+whose projects are all among its own; a `*` key manages every key. Revoking a key also revokes the
+keys created with it.
 
 Only the SHA-256 of a key is stored, so the token is shown once, when it is created. The first key
 is made on the command line, which needs only `DATABASE_URL`:
@@ -126,13 +129,17 @@ curl -X POST -H "authorization: Bearer $HMM_KEY" -d '{"lease_seconds": 1800}' \
 ```
 
 `200` means the claim is yours until the lease ends; claim again to extend it. `409` means another
-key holds it: skip the report. When done, `PATCH` the `ticket` you filed, which resolves the report,
-or the status `dismissed` if it needs no ticket, and `DELETE` the claim.
+key holds it: skip the report. When done, `PATCH` the `ticket` you filed, which moves a `new`
+report to `triaged`, or the status `dismissed` if it needs no ticket, and `DELETE` the claim.
+
+The report is `resolved` only once the work is done, and the server does not ask the tracker: set it
+by hand, or let whatever closes the ticket find the reports with `?ticket=HMM-2` and `PATCH` their
+status. `?status=open&has_ticket=true` lists the reports whose ticket is still open.
 
 ## Webhooks
 
-A webhook posts `report.created` and `report.status_changed` for one project to a URL, so an agent
-can react without polling. They are managed under `/v1/admin/webhooks` with the `admin` scope; the
+A webhook posts `report.created`, `report.status_changed` and `storage.warning` (half of a
+[storage budget](#policy) is used) for one project to a URL, so an agent can react without polling. They are managed under `/v1/admin/webhooks` with the `admin` scope; the
 signing secret is shown once, at creation. Deliveries are queued in the transaction that stores the
 change and sent in the background, so a slow receiver never delays ingest; failures are retried
 after 1 min, 5 min, 30 min, 2 h and 12 h. Several instances may run against one database without
@@ -173,18 +180,31 @@ storage budgets. Each field is optional:
   },
   "rate_per_minute": 30,
   "storage_budget_bytes": 5368709120,
-  "project_budget_bytes": 1073741824
+  "project_budget_bytes": 1073741824,
+  "daily_bytes_per_address": 104857600
 }
 ```
 
 - `projects`: only these keys are accepted. With `origins`, the request `Origin` must be listed.
-- `rate_per_minute`: per project key and client address (IPv6 addresses by /64), counted in memory
-  per instance. The address is the last entry of `X-Forwarded-For`, so run it behind one trusted
+- `rate_per_minute`: per project key and client address, counted in memory per instance. IPv6
+  addresses count by /64, and all the /64s of one /48 together get four times the limit. The address is the last entry of `X-Forwarded-For`, so run it behind one trusted
   proxy.
 - `storage_budget_bytes`: bytes kept across all projects, screenshots plus stored reports; a
   report that would go past it gets `507`. Default 5 GiB.
 - `project_budget_bytes`: the same for each project, default 1 GiB; a project's own
   `storage_budget_bytes` replaces it.
+- `daily_bytes_per_address`: bytes stored in 24 hours per project key and client address, counted
+  like `rate_per_minute`; past it a report gets `429`. Default 100 MiB. Without a proxy that sets
+  `X-Forwarded-For`, all senders count as one address.
+
+When a report takes a budget past half, the server logs `storage budget half used` and sends
+`storage.warning` to the webhooks that subscribe to it. To make room, an `admin` caller deletes
+reports, which removes their images too:
+
+```sh
+curl -X DELETE -H "authorization: Bearer $HMM_KEY" \
+  https://your-host/v1/admin/reports/cctui/r_8f2a91
+```
 
 The project key is public, as it ships in the page. `Origin` can be forged outside a browser, so
 these limit casual misuse, not a determined sender.
@@ -200,6 +220,19 @@ these limit casual misuse, not a determined sender.
 - `webhooks`, `webhook_deliveries`: the webhooks and each delivery with its attempts.
 - `attachments`: one row per screenshot with its size and `object_key`.
 - Objects are stored as `<project>/<report id>/<attachment id>-<random>.png`.
+- `storage_usage`: bytes kept per project, and in total under the empty name. Triggers maintain it.
+- `swept_objects`: the images the sweep has removed.
+
+### Sweep
+
+A put whose reply is lost, or a server killed between upload and commit, leaves an image that no
+report names. At start and then daily, the server looks for images older than one day that no row in
+`attachments` names. By default it only logs them. With `HMM_SWEEP=delete` it removes them and logs
+each one. It passes over objects whose key is not of the form above. The credentials must be allowed
+to list the bucket.
+
+After restoring an older database, set `HMM_SWEEP=report` first: the images of the reports that the
+restore lost count as orphans.
 
 Text is scrubbed of JWTs, bearer tokens, common API key formats, private keys and
 `password=`-style pairs, and URLs lose credentials and secret-looking query parameters, with the

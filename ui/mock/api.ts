@@ -1,6 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ApiKey, Delivery, Report, ReportSummary, Status, Webhook } from '../src/lib/api.ts';
-import { OPEN_STATUSES } from '../src/lib/labels.ts';
 import { createState, type MockState } from './fixtures.ts';
 import { fakeScreenshot } from './png.ts';
 
@@ -13,7 +12,7 @@ export interface MockResponse {
 const STATUSES: Status[] = ['new', 'triaged', 'in_progress', 'resolved', 'dismissed'];
 const OPEN: Status[] = ['new', 'triaged', 'in_progress'];
 const SCOPES = ['reports:read', 'attachments:read', 'reports:triage', 'admin'];
-const EVENTS = ['report.created', 'report.status_changed'];
+const EVENTS = ['report.created', 'report.status_changed', 'storage.warning'];
 const ALPHANUM = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 
 const now = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
@@ -78,6 +77,7 @@ export function createMockApi() {
 	function reports(params: URLSearchParams): MockResponse {
 		const project = params.get('project');
 		const kind = params.get('kind');
+		const hasTicket = params.get('has_ticket');
 		const q = params.get('q')?.toLowerCase();
 		const wanted = new Set(
 			params
@@ -90,6 +90,7 @@ export function createMockApi() {
 					(!project || r.project === project) &&
 					(!kind || r.kind === kind) &&
 					(wanted.size === 0 || wanted.has(r.status)) &&
+					(!hasTicket || (r.ticket !== null) === (hasTicket === 'true')) &&
 					(!q ||
 						r.comment.toLowerCase().includes(q) ||
 						(r.page_url ?? '').toLowerCase().includes(q) ||
@@ -116,9 +117,8 @@ export function createMockApi() {
 		if (errors.length) return invalid(errors);
 		const change = (type: string, from: unknown, to: unknown) =>
 			report.events.push({ at: now(), actor: state.actor, type, data: { from, to } });
-		const open = (status: unknown) => OPEN_STATUSES.includes(status as Status);
 		const attaching = typeof body.ticket === 'string' && body.ticket !== report.ticket;
-		if (attaching && open('status' in body ? body.status : report.status)) body.status = 'resolved';
+		if (attaching && (body.status ?? report.status) === 'new') body.status = 'triaged';
 		if ('status' in body && body.status !== report.status) {
 			change('status', report.status, body.status);
 			report.status = body.status as Status;
@@ -153,6 +153,7 @@ export function createMockApi() {
 			prefix: token(8),
 			projects,
 			scopes,
+			parent_id: null,
 			created_at: now(),
 			expires_at: typeof body.expires_at === 'string' ? body.expires_at : null,
 			revoked_at: null,
@@ -211,6 +212,9 @@ export function createMockApi() {
 						state.reports.filter((r) => r.project === project && r.status === s).length,
 					]),
 				),
+				open_with_ticket: state.reports.filter(
+					(r) => r.project === project && r.ticket !== null && OPEN.includes(r.status),
+				).length,
 			}));
 			return { status: 200, json: { projects } };
 		}
@@ -221,6 +225,11 @@ export function createMockApi() {
 			if (!report) return notFound;
 			if (seg.length === 3 && method === 'GET') return { status: 200, json: detail(report) };
 			if (seg.length === 3 && method === 'PATCH') return patchReport(report, data);
+			if (seg.length === 3 && method === 'DELETE') {
+				state.reports = state.reports.filter((r) => r !== report);
+				state.deliveries = state.deliveries.filter((d) => d.report_id !== report.id);
+				return { status: 204 };
+			}
 			if (seg[3] === 'attachments' && method === 'GET') {
 				const index = report.attachments.findIndex((a) => a.id === seg[4]);
 				const attachment = report.attachments[index];

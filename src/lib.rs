@@ -7,6 +7,7 @@ pub mod events;
 pub mod ingest;
 pub mod policy;
 pub mod redact;
+pub mod sweep;
 pub mod ui;
 pub mod webhook;
 
@@ -22,12 +23,25 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use object_store::ObjectStore;
 use sqlx::PgPool;
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{MigrateError, Migrator};
 use tokio::sync::Notify;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+/// The migrations up to 0.5.1. That release refuses to start when their table lists one it does
+/// not know, so later ones go to `migrations/additive` and are recorded apart.
 pub static MIGRATOR: Migrator = sqlx::migrate!();
+const ADDITIVE_TABLE: &str = "_hmm_additive_migrations";
+
+/// Brings the schema up to date. Migrations in `migrations/additive` must leave a database that the
+/// previous release can still use.
+pub async fn migrate(db: &PgPool) -> Result<(), MigrateError> {
+    MIGRATOR.run(db).await?;
+    let mut additive = sqlx::migrate!("./migrations/additive");
+    additive.dangerous_set_table_name(ADDITIVE_TABLE);
+    additive.set_ignore_missing(true);
+    additive.run(db).await
+}
 
 const ACCESS_LOG_DAYS: i32 = 90;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
@@ -40,6 +54,7 @@ pub struct AppState {
     pub blobs: Arc<dyn ObjectStore>,
     pub policy: policy::Policy,
     pub limiter: policy::Limiter,
+    pub daily_bytes: policy::Limiter,
     pub webhooks: webhook::Settings,
     /// Wakes the webhook worker once a delivery has been committed.
     pub wake: Notify,
@@ -54,7 +69,8 @@ impl AppState {
             db,
             blobs,
             policy,
-            limiter: policy::Limiter::default(),
+            limiter: policy::Limiter::new(policy::MINUTE),
+            daily_bytes: policy::Limiter::new(policy::DAY),
             webhooks: webhook::Settings::default(),
             wake: Notify::new(),
             ui_dir: PathBuf::new(),
@@ -75,7 +91,8 @@ pub fn build_router(state: Arc<AppState>, max_body_bytes: usize) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods([Method::POST])
-        .allow_headers([header::CONTENT_TYPE, HeaderName::from_static(ingest::KEY_HEADER)]);
+        .allow_headers([header::CONTENT_TYPE, HeaderName::from_static(ingest::KEY_HEADER)])
+        .expose_headers([header::RETRY_AFTER]);
     Router::new()
         .route("/v1/reports", post(ingest::receive))
         .layer(DefaultBodyLimit::max(max_body_bytes))
