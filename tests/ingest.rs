@@ -140,6 +140,27 @@ async fn a_report_is_stored_with_its_images_in_the_object_store() {
 }
 
 #[tokio::test]
+async fn a_report_with_a_text_cut_inside_an_emoji_is_stored() {
+    let Some(app) = app(None).await else { return };
+    let mut report = report("half-emoji");
+    report["items"][0]["target"]["text"] = json!("Add HALF");
+    let body = report.to_string().replace("HALF", r"\ud83d…");
+
+    let (status, _) = post(&app, Some("half-emoji"), None, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let text: String = sqlx::query_scalar(
+        "SELECT envelope #>> '{items,0,target,text}' FROM reports WHERE project = $1 AND id = $2",
+    )
+    .bind(report["project"].as_str())
+    .bind(report["id"].as_str())
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert_eq!(text, "Add \u{fffd}…");
+}
+
+#[tokio::test]
 async fn a_repeated_report_is_acknowledged_and_stored_once() {
     let Some(app) = app(None).await else { return };
     let report = report("repeats");

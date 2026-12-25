@@ -347,8 +347,8 @@ pub async fn receive(
 ) -> Result<Response, Reject> {
     let key = header_str(&headers, KEY_HEADER)
         .ok_or(Reject::new(StatusCode::UNAUTHORIZED, "missing x-hmm-key"))?;
-    let mut report: Value = serde_json::from_slice(&body)
-        .map_err(|_| Reject::new(StatusCode::BAD_REQUEST, "invalid body"))?;
+    let mut report: Value =
+        envelope::parse(&body).map_err(|_| Reject::new(StatusCode::BAD_REQUEST, "invalid body"))?;
     envelope::validate(&report).map_err(|details| Reject {
         status: StatusCode::BAD_REQUEST,
         error: "invalid envelope",
