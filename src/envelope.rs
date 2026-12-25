@@ -37,6 +37,44 @@ fn has_nul(value: &Value) -> bool {
     }
 }
 
+/// The UTF-16 unit written as `\uXXXX` at `at`.
+fn escaped_unit(body: &[u8], at: usize) -> Option<u16> {
+    let hex = body.get(at..at + 6)?.strip_prefix(b"\\u")?;
+    u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+}
+
+/// Replaces every escaped half of a surrogate pair that lacks its other half by U+FFFD.
+fn mend_halves(body: &[u8]) -> Vec<u8> {
+    let mut out = body.to_vec();
+    let mut at = 0;
+    while at < out.len() {
+        if out[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        at += match escaped_unit(&out, at) {
+            Some(0xD800..=0xDBFF)
+                if matches!(escaped_unit(&out, at + 6), Some(0xDC00..=0xDFFF)) =>
+            {
+                12
+            }
+            Some(0xD800..=0xDFFF) => {
+                out[at + 2..at + 6].copy_from_slice(b"fffd");
+                6
+            }
+            Some(_) => 6,
+            None => 2,
+        };
+    }
+    out
+}
+
+/// Clients up to 0.16.0 can cut a text inside an emoji. `JSON.stringify` escapes the half that is
+/// left, `serde_json` refuses it, and the client would send the same bytes for ever.
+pub fn parse(body: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(body).or_else(|_| serde_json::from_slice(&mend_halves(body)))
+}
+
 /// Returns every problem found, as `path: message`.
 pub fn validate(envelope: &Value) -> Result<(), Vec<String>> {
     let mut errors: Vec<String> = SCHEMA
@@ -92,7 +130,23 @@ pub fn validate(envelope: &Value) -> Result<(), Vec<String>> {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::validate;
+    use super::{parse, validate};
+
+    #[test]
+    fn half_an_emoji_is_replaced_and_everything_else_is_kept() {
+        let body = r#"{"cut":"x\ud83d…","end":"\ud83d","tail":"\ude00","twice":"\ud83d\ud83d\ude00","whole":"\ud83d\ude00","plain":"\\ud83d"}"#;
+        let expected = json!({
+            "cut": "x\u{fffd}…",
+            "end": "\u{fffd}",
+            "tail": "\u{fffd}",
+            "twice": "\u{fffd}😀",
+            "whole": "😀",
+            "plain": "\\ud83d",
+        });
+        assert_eq!(parse(body.as_bytes()).unwrap(), expected);
+        assert!(parse(br#"{"cut":"\ud83d"#).is_err());
+        assert!(parse(b"not json").is_err());
+    }
 
     fn sample() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/sample.json")).unwrap()
