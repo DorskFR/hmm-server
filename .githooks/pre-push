@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fast checks only: CI runs clippy and the tests on every pull request.
+if command -v audit-locks >/dev/null; then audit-locks </dev/null || exit 1; fi
+cargo +nightly fmt --check || exit 1
+cd ui && npx --no-install biome check . && npx --no-install tsumikit-lint src
