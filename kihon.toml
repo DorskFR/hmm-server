@@ -1,0 +1,6 @@
+web = "ui"
+commit = ["rust-format", "design"]
+push = ["holes", "rust-format", "web-format", "design"]
+
+[args]
+rust-format = "+nightly"
